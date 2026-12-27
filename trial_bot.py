@@ -22,8 +22,9 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from dotenv import load_dotenv
 from promo_db import PromoDB, today
 from discovery import Discovery
+from shop_catalog import ShopCatalog, CATEGORY_LABELS
 
-SHOPS = ["Ozon", "Wildberries", "Яндекс Маркет", "AliExpress", "Мегамаркет", "Другие"]
+LEGACY_SHOPS = ["Ozon", "Wildberries", "Яндекс Маркет", "AliExpress", "Мегамаркет", "Другие"]
 WELCOME_IMAGE = Path(__file__).resolve().with_name("welcome.jpg")
 
 def promo_text(p):
@@ -33,33 +34,72 @@ def promo_text(p):
             f"💸 Скидка: {escape(p['discount'])}\n"
             f"ℹ️ {escape(p['description'])}{expiry}")
 
-def promo_keyboard(p):
+def promo_keyboard(p, back=False):
     kb = InlineKeyboardBuilder()
     kb.add(InlineKeyboardButton(text="📋 Скопировать код", copy_text=CopyTextButton(text=p["code"])))
     if p["url"]:
         kb.add(InlineKeyboardButton(text="Открыть магазин", url=p["url"]))
+    if back:
+        kb.add(InlineKeyboardButton(text="◀️ Каталог магазинов", callback_data="catalog:home"))
     kb.adjust(1)
     return kb.as_markup()
 
 def shop_key(shop):
     return hashlib.sha256(shop.encode()).hexdigest()[:20]
 
-def shop_keyboard(shops, page=0):
+PAGE_SIZE = 12
+
+def catalog_home_keyboard(catalog):
     kb = InlineKeyboardBuilder()
-    size = 12
-    page = max(0, min(page, (len(shops) - 1) // size))
-    for shop in shops[page * size:(page + 1) * size]:
-        kb.button(text=shop[:60], callback_data=f"shopid:{shop_key(shop)}")
-    kb.adjust(2)
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"shops:{page-1}"))
-    if (page + 1) * size < len(shops):
-        nav.append(InlineKeyboardButton(text="Далее ▶️", callback_data=f"shops:{page+1}"))
-    if nav:
-        kb.row(*nav)
+    kb.row(InlineKeyboardButton(text="✅ Есть промокоды", callback_data="catalog:active:0"))
+    kb.row(InlineKeyboardButton(text="🔎 Найти магазин", callback_data="catalog:search"),
+           InlineKeyboardButton(text="📋 Все магазины", callback_data="catalog:all:0"))
+    for scope, label in CATEGORY_LABELS.items():
+        kb.button(text=label, callback_data=f"catalog:{scope}:0")
+    kb.adjust(1, 2, 2, 2, 2, 2, 2, 2)
     kb.row(InlineKeyboardButton(text="🔥 Новые промокоды", callback_data="latest"))
     return kb.as_markup()
+
+def catalog_title(catalog):
+    return (f"Выбери магазин или категорию. В каталоге {len(catalog.shops)} магазинов и сервисов, "
+            f"из них с опубликованными активными промокодами — {catalog.count_active()}.\n"
+            "✅ — в каталоге есть активный промокод. Если отметки нет, пока нет опубликованных активных кодов.")
+
+def back_keyboard():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="◀️ Каталог магазинов", callback_data="catalog:home")
+    return kb.as_markup()
+
+def shop_keyboard(catalog, names, page=0, scope="all", paginate=True):
+    kb = InlineKeyboardBuilder()
+    page = max(0, min(page, (len(names) - 1) // PAGE_SIZE))
+    for shop in names[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
+        marker = "✅ " if catalog.is_active(shop) else ""
+        kb.button(text=(marker + shop)[:60], callback_data=f"shopid:{shop_key(shop)}")
+    kb.adjust(2)
+    nav = []
+    if paginate and page > 0:
+        nav.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"catalog:{scope}:{page-1}"))
+    if paginate and (page + 1) * PAGE_SIZE < len(names):
+        nav.append(InlineKeyboardButton(text="Далее ▶️", callback_data=f"catalog:{scope}:{page+1}"))
+    if nav:
+        kb.row(*nav)
+    if scope != "search":
+        kb.row(InlineKeyboardButton(text="🔎 Найти магазин", callback_data="catalog:search"))
+    kb.row(InlineKeyboardButton(text="◀️ Каталог", callback_data="catalog:home"))
+    return kb.as_markup()
+
+def catalog_page(catalog, scope, page):
+    names = catalog.names(scope)
+    last = max(0, (len(names) - 1) // PAGE_SIZE)
+    page = max(0, min(page, last))
+    title = {"all": "Все магазины", "active": "✅ Есть промокоды"}.get(scope, CATEGORY_LABELS.get(scope, "Магазины"))
+    if not names:
+        text = f"{title}\n\nПока нет магазинов с опубликованными кодами." if scope == "active" else f"{title}\n\nПока нет магазинов в этой категории."
+    else:
+        text = f"{title} — {len(names)}. Страница {page + 1}/{last + 1}."
+        text += "\n✅ — есть опубликованный активный промокод."
+    return text, shop_keyboard(catalog, names, page, scope)
 
 class AccessAndRateLimit(BaseMiddleware):
     """Only direct chats, public reads when enabled; bounded temporary rate counters."""
@@ -102,8 +142,14 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None):
     dp.callback_query.outer_middleware(access)
 
     async def catalog():
-        custom = await asyncio.to_thread(db.shop_names)
-        return list(dict.fromkeys(SHOPS + custom))
+        return ShopCatalog(await asyncio.to_thread(db.shop_names))
+
+    async def render_catalog(message, text, markup):
+        try:
+            await message.edit_text(text, reply_markup=markup, parse_mode=None)
+        except TelegramAPIError:
+            # Very old buttons may be attached to a non-editable message.
+            await message.answer(text, reply_markup=markup, parse_mode=None)
 
     def is_admin(message):
         return bool(message.from_user and message.from_user.id in admins and message.chat.type == "private")
@@ -114,19 +160,29 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None):
             return False
         return True
 
-    async def show(message, promos, empty="Пока нет опубликованных промокодов."):
+    async def show(message, promos, empty="Пока нет опубликованных промокодов.", back=False):
         if not promos:
-            await message.answer(empty)
+            await message.answer(empty, reply_markup=back_keyboard() if back else None, parse_mode=None)
         for p in promos:
-            await message.answer(promo_text(p), reply_markup=promo_keyboard(p), parse_mode="HTML")
+            await message.answer(promo_text(p), reply_markup=promo_keyboard(p, back=back), parse_mode="HTML")
+
+    async def show_shop(message, snapshot, name):
+        canonical = snapshot.resolve(name) or name
+        rows = []
+        for db_name in snapshot.records(canonical):
+            rows.extend(await asyncio.to_thread(db.get, shop=db_name))
+        rows.sort(key=lambda row: row["id"], reverse=True)
+        await show(message, rows[:10],
+                   f"Для магазина {canonical} пока нет актуальных предложений.", back=True)
 
     @dp.message(CommandStart())
     async def start(message: Message):
         text = ("🎁 <b>Промокоды 24/7</b>\n"
                 + ("Открытая бета-версия. Бесплатно для всех.\n\n" if public else "Закрытая пробная версия.\n\n")
                 + "Выбери магазин или команду:\n/latest — свежие предложения\n"
-                  "/shops — каталог магазинов\n/search слово — поиск промокодов\n\n"
-                  "Каталог пополняется вручную: публикуем только проверенные предложения. "
+                  "/shops — каталог и категории\n/shops название — найти магазин\n"
+                  "/search слово — поиск промокодов\n\n"
+                  "Каталог регулярно пополняется. Проверяем условия и сроки по официальным источникам. "
                   "Если кодов нет, загляни позже. Условия акции проверяй в магазине.")
         if is_admin(message):
             text += "\n\n🔐 <b>Меню владельца</b>\n/add — добавить код\n/remove — скрыть код\n/stats — статистика каталога\n/find — проверить источник\n/candidates — найденные коды"
@@ -138,11 +194,55 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None):
         except (OSError, TelegramAPIError) as exc:
             # The normal text menu remains available if a photo cannot be uploaded.
             logging.getLogger(__name__).warning("Welcome image unavailable (%s)", type(exc).__name__)
-        await message.answer(text, reply_markup=shop_keyboard(await catalog()), parse_mode="HTML")
+        snapshot = await catalog()
+        await message.answer(text + "\n\n" + catalog_title(snapshot),
+                             reply_markup=catalog_home_keyboard(snapshot), parse_mode="HTML")
 
     @dp.message(Command("shops"))
     async def shops(message: Message):
-        await message.answer("Выбери магазин:", reply_markup=shop_keyboard(await catalog()))
+        snapshot = await catalog()
+        parts = (message.text or "").split(maxsplit=1)
+        query = parts[1].strip() if len(parts) > 1 else ""
+        if not query:
+            await message.answer(catalog_title(snapshot), reply_markup=catalog_home_keyboard(snapshot))
+            return
+        if len(query) > 100:
+            await message.answer("Напиши короткое название, до 100 символов: /shops Озон", reply_markup=back_keyboard())
+            return
+        names = snapshot.find(query)
+        if not names:
+            await message.answer("Магазин не найден. Попробуй другое написание: /shops Озон или /shops Ozon.",
+                                 reply_markup=back_keyboard())
+            return
+        text = f"Найдено магазинов: {len(names)}. ✅ — есть опубликованный активный промокод."
+        if len(names) > PAGE_SIZE:
+            text += f" Показаны первые {PAGE_SIZE}; уточни название для остальных."
+        await message.answer(text, reply_markup=shop_keyboard(snapshot, names, scope="search", paginate=False))
+
+    @dp.callback_query(F.data == "catalog:home")
+    async def catalog_home(call: CallbackQuery):
+        await call.answer()
+        snapshot = await catalog()
+        await render_catalog(call.message, catalog_title(snapshot), catalog_home_keyboard(snapshot))
+
+    @dp.callback_query(F.data == "catalog:search")
+    async def catalog_search(call: CallbackQuery):
+        await call.answer()
+        await call.message.answer("Чтобы найти магазин, отправь /shops и его название. Например:\n"
+                                  "/shops Озон\n/shops Wildberries\n/shops Ситилинк",
+                                  reply_markup=back_keyboard())
+
+    @dp.callback_query(F.data.startswith("catalog:"))
+    async def selected_catalog_page(call: CallbackQuery):
+        await call.answer()
+        parts = call.data.split(":")
+        if len(parts) != 3:
+            return
+        _, scope, suffix = parts
+        if scope not in {"all", "active", *CATEGORY_LABELS} or not suffix.isascii() or not suffix.isdigit() or len(suffix) > 5:
+            return
+        text, markup = catalog_page(await catalog(), scope, int(suffix))
+        await render_catalog(call.message, text, markup)
 
     @dp.message(Command("latest"))
     async def latest(message: Message):
@@ -157,26 +257,30 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None):
     async def shop_page(call: CallbackQuery):
         suffix = call.data.split(":", 1)[1]
         await call.answer()
-        if suffix.isdigit() and len(suffix) <= 5:
-            await call.message.edit_reply_markup(reply_markup=shop_keyboard(await catalog(), int(suffix)))
+        if suffix.isascii() and suffix.isdigit() and len(suffix) <= 5:
+            text, markup = catalog_page(await catalog(), "all", int(suffix))
+            await render_catalog(call.message, text, markup)
 
     @dp.callback_query(F.data.startswith("shopid:"))
     async def shop_by_id(call: CallbackQuery):
         await call.answer()
         key = call.data.split(":", 1)[1]
-        shop = next((name for name in await catalog() if shop_key(name) == key), None)
+        snapshot = await catalog()
+        # Old buttons may contain a historical database spelling or one of the
+        # original six labels. Resolve those alongside the new canonical names.
+        names = list(snapshot.shops) + LEGACY_SHOPS + [
+            n for group in snapshot.active_names.values() for n in group]
+        shop = next((name for name in names if shop_key(name) == key), None)
         if shop is None:
-            await call.message.answer("Магазин не найден. Открой /shops.")
+            await call.message.answer("Магазин не найден. Открой /shops.", reply_markup=back_keyboard())
             return
-        await show(call.message, await asyncio.to_thread(db.get, shop=shop),
-                   f"Для магазина {shop} пока нет актуальных предложений.")
+        await show_shop(call.message, snapshot, shop)
 
     @dp.callback_query(F.data.startswith("shop:"))
     async def shop_callback(call: CallbackQuery):
         await call.answer()
         shop = call.data.split(":", 1)[1]
-        await show(call.message, await asyncio.to_thread(db.get, shop=shop),
-                   f"Для магазина {shop} пока нет актуальных предложений.")
+        await show_shop(call.message, await catalog(), shop)
 
     @dp.message(Command("search"))
     async def search(message: Message):
@@ -308,7 +412,7 @@ def make_app(bot, dp, db, secret, public_url=None, discovery=None):
             try:
                 await bot.set_my_commands([
                     BotCommand(command="start", description="Главное меню"),
-                    BotCommand(command="shops", description="Магазины"),
+                    BotCommand(command="shops", description="Каталог и поиск магазинов"),
                     BotCommand(command="latest", description="Свежие промокоды"),
                     BotCommand(command="search", description="Поиск по каталогу"),
                 ])
