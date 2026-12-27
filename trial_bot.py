@@ -1,17 +1,19 @@
-"""Private webhook trial. Original bot.py and its database remain untouched."""
+"""Public beta with owner-only catalog administration and no persisted visitor data."""
 import asyncio
 import logging
 import hashlib
 import os
 import re
 from datetime import date
+from collections import OrderedDict, deque
+from time import monotonic
 from html import escape
 from urllib.parse import urlparse
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, CallbackQuery, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, CopyTextButton, BotCommand
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from dotenv import load_dotenv
@@ -28,34 +30,84 @@ def promo_text(p):
 
 def promo_keyboard(p):
     kb = InlineKeyboardBuilder()
+    kb.add(InlineKeyboardButton(text="📋 Скопировать код", copy_text=CopyTextButton(text=p["code"])))
     if p["url"]:
         kb.add(InlineKeyboardButton(text="Открыть магазин", url=p["url"]))
-    return kb.as_markup() if p["url"] else None
-
-def shop_keyboard():
-    kb = InlineKeyboardBuilder()
-    for shop in SHOPS:
-        kb.button(text=shop, callback_data=f"shop:{shop}")
-    kb.adjust(2)
+    kb.adjust(1)
     return kb.as_markup()
 
-class PrivateOnly(BaseMiddleware):
-    def __init__(self, admins):
+def shop_key(shop):
+    return hashlib.sha256(shop.encode()).hexdigest()[:20]
+
+def shop_keyboard(shops, page=0):
+    kb = InlineKeyboardBuilder()
+    size = 12
+    page = max(0, min(page, (len(shops) - 1) // size))
+    for shop in shops[page * size:(page + 1) * size]:
+        kb.button(text=shop[:60], callback_data=f"shopid:{shop_key(shop)}")
+    kb.adjust(2)
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"shops:{page-1}"))
+    if (page + 1) * size < len(shops):
+        nav.append(InlineKeyboardButton(text="Далее ▶️", callback_data=f"shops:{page+1}"))
+    if nav:
+        kb.row(*nav)
+    kb.row(InlineKeyboardButton(text="🔥 Новые промокоды", callback_data="latest"))
+    return kb.as_markup()
+
+class AccessAndRateLimit(BaseMiddleware):
+    """Only direct chats, public reads when enabled; bounded temporary rate counters."""
+    def __init__(self, admins, public):
         self.admins = admins
+        self.public = public
+        self.recent = OrderedDict()
 
     async def __call__(self, handler, event, data):
         if isinstance(event, Message):
-            if event.chat.type != "private" or not event.from_user or event.from_user.id not in self.admins:
+            if event.chat.type != "private" or not event.from_user:
                 return None
         elif isinstance(event, CallbackQuery):
-            if not isinstance(event.message, Message) or event.message.chat.type != "private" or event.from_user.id not in self.admins:
+            if not isinstance(event.message, Message) or event.message.chat.type != "private":
                 return None
+        user_id = event.from_user.id
+        if not self.public and user_id not in self.admins:
+            return None
+        if user_id not in self.admins:
+            now = monotonic()
+            while self.recent and (len(self.recent) >= 4096 or now-self.recent[next(iter(self.recent))][-1] > 30):
+                self.recent.popitem(last=False)
+            times = self.recent.pop(user_id, deque())
+            while times and now-times[0] > 10:
+                times.popleft()
+            if len(times) >= 6:
+                self.recent[user_id] = times
+                if isinstance(event, CallbackQuery):
+                    await event.answer("Слишком часто. Попробуй через несколько секунд.")
+                return None
+            times.append(now)
+            self.recent[user_id] = times
         return await handler(event, data)
 
-def make_dispatcher(db, admins, disposable=False):
+def make_dispatcher(db, admins, disposable=False, public=True):
     dp = Dispatcher()
-    dp.message.outer_middleware(PrivateOnly(admins))
-    dp.callback_query.outer_middleware(PrivateOnly(admins))
+    public = public and not disposable
+    access = AccessAndRateLimit(admins, public)
+    dp.message.outer_middleware(access)
+    dp.callback_query.outer_middleware(access)
+
+    async def catalog():
+        custom = await asyncio.to_thread(db.shop_names)
+        return list(dict.fromkeys(SHOPS + custom))
+
+    def is_admin(message):
+        return bool(message.from_user and message.from_user.id in admins and message.chat.type == "private")
+
+    async def require_admin(message):
+        if not is_admin(message):
+            await message.answer("Эта команда доступна только владельцу.")
+            return False
+        return True
 
     async def show(message, promos, empty="Пока нет опубликованных промокодов."):
         if not promos:
@@ -65,18 +117,21 @@ def make_dispatcher(db, admins, disposable=False):
 
     @dp.message(CommandStart())
     async def start(message: Message):
-        await message.answer(
-            "👋 <b>Промокоды 24/7</b>\nЗакрытая пробная версия.\n\n"
-            "Выбери магазин или команду:\n/latest — актуальные предложения\n"
-            "/shops — магазины\n/search слово — поиск\n"
-            "/add — добавить проверенный код\n/remove — скрыть код\n/stats — статистика каталога"
-            "\n\nПробный каталог не заполняется вымышленными кодами."
-            + ("\n⚠️ Локальная демо-база: записи могут исчезнуть при перезапуске." if disposable else ""),
-            reply_markup=shop_keyboard(), parse_mode="HTML")
+        text = ("🎁 <b>Промокоды 24/7</b>\n"
+                + ("Открытая бета-версия. Бесплатно для всех.\n\n" if public else "Закрытая пробная версия.\n\n")
+                + "Выбери магазин или команду:\n/latest — свежие предложения\n"
+                  "/shops — каталог магазинов\n/search слово — поиск промокодов\n\n"
+                  "Каталог пополняется вручную: публикуем только проверенные предложения. "
+                  "Если кодов нет, загляни позже. Условия акции проверяй в магазине.")
+        if is_admin(message):
+            text += "\n\n🔐 <b>Меню владельца</b>\n/add — добавить код\n/remove — скрыть код\n/stats — статистика каталога"
+            if disposable:
+                text += "\n⚠️ Локальная демо-база может очиститься при перезапуске."
+        await message.answer(text, reply_markup=shop_keyboard(await catalog()), parse_mode="HTML")
 
     @dp.message(Command("shops"))
     async def shops(message: Message):
-        await message.answer("Выбери магазин:", reply_markup=shop_keyboard())
+        await message.answer("Выбери магазин:", reply_markup=shop_keyboard(await catalog()))
 
     @dp.message(Command("latest"))
     async def latest(message: Message):
@@ -86,6 +141,24 @@ def make_dispatcher(db, admins, disposable=False):
     async def latest_callback(call: CallbackQuery):
         await call.answer()
         await show(call.message, await asyncio.to_thread(db.get, limit=5))
+
+    @dp.callback_query(F.data.startswith("shops:"))
+    async def shop_page(call: CallbackQuery):
+        suffix = call.data.split(":", 1)[1]
+        await call.answer()
+        if suffix.isdigit() and len(suffix) <= 5:
+            await call.message.edit_reply_markup(reply_markup=shop_keyboard(await catalog(), int(suffix)))
+
+    @dp.callback_query(F.data.startswith("shopid:"))
+    async def shop_by_id(call: CallbackQuery):
+        await call.answer()
+        key = call.data.split(":", 1)[1]
+        shop = next((name for name in await catalog() if shop_key(name) == key), None)
+        if shop is None:
+            await call.message.answer("Магазин не найден. Открой /shops.")
+            return
+        await show(call.message, await asyncio.to_thread(db.get, shop=shop),
+                   f"Для магазина {shop} пока нет актуальных предложений.")
 
     @dp.callback_query(F.data.startswith("shop:"))
     async def shop_callback(call: CallbackQuery):
@@ -97,13 +170,15 @@ def make_dispatcher(db, admins, disposable=False):
     @dp.message(Command("search"))
     async def search(message: Message):
         query = message.text.partition(" ")[2].strip()
-        if not query:
-            await message.answer("Напиши запрос: /search смартфон")
+        if not query or len(query) > 100:
+            await message.answer("Напиши короткий запрос (до 100 символов): /search смартфон")
             return
         await show(message, await asyncio.to_thread(db.get, query=query), "Ничего не найдено.")
 
     @dp.message(Command("add"))
     async def add(message: Message):
+        if not await require_admin(message):
+            return
         parts = [x.strip() for x in message.text.partition(" ")[2].split("|")]
         if len(parts) != 6:
             await message.answer("Формат:\n/add Магазин | КОД | скидка | условия | ссылка | YYYY-MM-DD\n"
@@ -130,10 +205,12 @@ def make_dispatcher(db, admins, disposable=False):
                 await message.answer("Нужна обычная ссылка http:// или https://.")
                 return
         await asyncio.to_thread(db.add, shop, code, discount, description, url, expires)
-        await message.answer("✅ Код сохранён в пробном каталоге. Проверка действительности — вручную.")
+        await message.answer("✅ Код сохранён в каталоге. Проверка действительности — вручную.")
 
     @dp.message(Command("remove"))
     async def remove(message: Message):
+        if not await require_admin(message):
+            return
         parts = [v.strip() for v in message.text.partition(" ")[2].split("|")]
         if len(parts) != 2 or not all(parts):
             await message.answer("Формат: /remove Магазин | КОД")
@@ -143,6 +220,8 @@ def make_dispatcher(db, admins, disposable=False):
 
     @dp.message(Command("stats"))
     async def stats(message: Message):
+        if not await require_admin(message):
+            return
         await message.answer(f"🎟 Активных промокодов: {await asyncio.to_thread(db.count)}\n"
                              "Личные данные пользователей не сохраняются.")
 
@@ -166,6 +245,18 @@ def make_app(bot, dp, db, secret, public_url=None):
             await bot.set_webhook(public_url.rstrip("/") + "/telegram",
                                   secret_token=secret,
                                   allowed_updates=dp.resolve_used_update_types())
+            profile = await bot.get_me()
+            if profile.username:
+                print(f"Telegram bot ready: https://t.me/{profile.username}", flush=True)
+            try:
+                await bot.set_my_commands([
+                    BotCommand(command="start", description="Главное меню"),
+                    BotCommand(command="shops", description="Магазины"),
+                    BotCommand(command="latest", description="Свежие промокоды"),
+                    BotCommand(command="search", description="Поиск по каталогу"),
+                ])
+            except Exception:
+                logging.warning("Не удалось обновить список команд Telegram.")
     dp.startup.register(startup)
     app.router.add_get("/healthz", health)
     app.router.add_get("/", health)
@@ -194,7 +285,7 @@ def main():
         raise RuntimeError("Set DATABASE_URL for durable data, or explicitly set DISPOSABLE_DEMO=1.")
     db = PromoDB(url, os.environ.get("DB_PATH", "trial-promos.db"))
     bot = Bot(token)
-    dp = make_dispatcher(db, admins, disposable=not bool(url))
+    dp = make_dispatcher(db, admins, disposable=not bool(url), public=os.getenv("PUBLIC_MODE", "1") != "0")
     web.run_app(make_app(bot, dp, db, secret, public_url), host="0.0.0.0",
                 port=int(os.environ.get("PORT", "10000")))
 

@@ -6,11 +6,11 @@ from pathlib import Path
 from datetime import datetime, timezone
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
-from aiogram.methods import SendMessage, AnswerCallbackQuery
+from aiogram.methods import SendMessage, AnswerCallbackQuery, EditMessageReplyMarkup
 from aiogram.types import Message
 from aiohttp.test_utils import TestClient, TestServer
 from promo_db import PromoDB
-from trial_bot import make_dispatcher, make_app
+from trial_bot import make_dispatcher, make_app, shop_key
 
 SECRET = "offline-test-secret_1234567890"
 
@@ -25,7 +25,7 @@ class FakeTelegram(BaseSession):
         if isinstance(method, SendMessage):
             return Message.model_validate({"message_id": 1000, "date": 1700000000,
                 "chat": {"id": method.chat_id, "type": "private"}, "text": method.text})
-        if isinstance(method, AnswerCallbackQuery):
+        if isinstance(method, (AnswerCallbackQuery, EditMessageReplyMarkup)):
             return True
         raise AssertionError(f"Unexpected Telegram call: {type(method).__name__}")
     async def stream_content(self, *args, **kwargs):
@@ -64,8 +64,11 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.post("/start", secret="incorrect")).status, 401)
         self.assertEqual(len(self.session.sent), 0)
         self.assertEqual((await self.post("/start", uid=43)).status, 200)
+        self.assertIn("Бесплатно для всех", self.session.sent[-1].text)
+        self.assertNotIn("/add", self.session.sent[-1].text)
+        n = len(self.session.sent)
         self.assertEqual((await self.post("/start", chat_type="group")).status, 200)
-        self.assertEqual(len(self.session.sent), 0)
+        self.assertEqual(len(self.session.sent), n)
 
     async def test_menu_add_search_remove_and_persistence(self):
         self.assertEqual((await self.post("/start")).status, 200)
@@ -96,10 +99,43 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.post("/remove Ozon | TESTCODE")).status, 200)
         self.assertEqual(self.db.count(), 0)
 
+    async def test_public_read_and_owner_only_mutation(self):
+        self.db.add("Ozon","TEST","1%","Test", "", None)
+        self.assertEqual((await self.post("/latest", uid=43)).status, 200)
+        self.assertIn("TEST", self.session.sent[-1].text)
+        self.assertEqual(self.session.sent[-1].reply_markup.inline_keyboard[0][0].copy_text.text,"TEST")
+        self.assertEqual((await self.post("/add Ozon | BAD | 90% | bad | |", uid=43)).status,200)
+        self.assertIn("только владельцу",self.session.sent[-1].text)
+        self.assertEqual(self.db.count(),1)
+        self.assertEqual((await self.post("/remove Ozon | TEST", uid=43)).status,200)
+        self.assertIn("только владельцу",self.session.sent[-1].text)
+        self.assertEqual(self.db.count(),1)
+        self.assertEqual((await self.post("/stats", uid=43)).status,200)
+        self.assertIn("только владельцу",self.session.sent[-1].text)
+        self.assertEqual((await self.post("/search test", uid=43)).status,200)
+        self.assertIn("TEST", self.session.sent[-1].text)
+
+    async def test_growing_catalog_and_pagination(self):
+        for i in range(20):
+            self.db.add(f"Магазин {i:02}","TEST","1%","Fixture","",None)
+        await self.post("/shops",uid=77)
+        keyboard=self.session.sent[-1].reply_markup.inline_keyboard
+        self.assertTrue(any(b.callback_data=="shops:1" for row in keyboard for b in row))
+        self.assertEqual(len(self.db.shop_names()),20)
+
+    async def test_public_rate_limit(self):
+        for _ in range(6):
+            await self.post("/latest",uid=88)
+        n=len(self.session.sent)
+        await self.post("/latest",uid=88)
+        self.assertEqual(n,len(self.session.sent))
+        await self.post("/latest",uid=89)
+        self.assertEqual(n+1,len(self.session.sent))
+
     async def test_shop_callback(self):
         self.db.add("Ozon","TEST","1%","Test", "", None)
-        data = {"update_id": 999, "callback_query": {"id":"cb", "from":{"id":42,"is_bot":False,"first_name":"Test"},
-                "chat_instance":"private", "data":"shop:Ozon", "message":{"message_id":1,"date":1700000000,"chat":{"id":42,"type":"private"},"text":"Меню"}}}
+        data = {"update_id": 999, "callback_query": {"id":"cb", "from":{"id":43,"is_bot":False,"first_name":"Test"},
+                "chat_instance":"private", "data":f"shopid:{shop_key('Ozon')}", "message":{"message_id":1,"date":1700000000,"chat":{"id":43,"type":"private"},"text":"Меню"}}}
         r = await self.client.post("/telegram", json=data, headers={"X-Telegram-Bot-Api-Secret-Token":SECRET})
         self.assertEqual(r.status,200)
         self.assertIn("TEST", self.session.sent[-1].text)

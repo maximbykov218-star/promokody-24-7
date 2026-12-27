@@ -79,6 +79,11 @@ class PromoDB:
                 """, (shop,code,discount,description,url,expires or None,
                 datetime.now(timezone.utc).isoformat()))
 
+    def shop_names(self):
+        with self.connect() as conn:
+            rows = self.execute(conn, "SELECT DISTINCT shop FROM trial_promos WHERE " + ACTIVE + " ORDER BY shop", (today(),)).fetchall()
+            return [r["shop"] for r in rows]
+
     def count(self):
         with self.connect() as conn:
             return self.execute(conn, "SELECT COUNT(*) AS n FROM trial_promos WHERE " + ACTIVE, (today(),)).fetchone()["n"]
