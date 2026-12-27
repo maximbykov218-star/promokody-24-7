@@ -82,9 +82,16 @@ class PromoDB:
             return self.execute(conn, """SELECT * FROM promo_candidates WHERE expires_at >= ?
                 ORDER BY expires_at, coupon_id LIMIT ? OFFSET ?""", (now,limit,offset)).fetchall()
 
-    def get(self, shop=None, query=None, limit=10):
+    def get(self, shop=None, query=None, limit=10, shops=None):
         clauses = [ACTIVE]
         args = [today()]
+        if shops is not None:
+            # Restrict before ORDER/LIMIT so hidden rows never displace allowed results.
+            shops = tuple(dict.fromkeys(shops))
+            if not shops:
+                return []
+            clauses.append("shop IN (" + ",".join("?" for _ in shops) + ")")
+            args.extend(shops)
         if shop:
             clauses.append("shop = ?")
             args.append(shop)

@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from collections import OrderedDict, deque
 from time import monotonic
@@ -22,11 +23,50 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from dotenv import load_dotenv
 from promo_db import PromoDB, today
 from discovery import Discovery
-from shop_catalog import ShopCatalog, CATEGORY_LABELS, normalize
+from shop_catalog import ShopCatalog, CATEGORY_LABELS, normalize, allowed_shop, resolve_shop
 from subscriptions import NotificationService, production_store, now_us
 
-LEGACY_SHOPS = ["Ozon", "Wildberries", "Яндекс Маркет", "AliExpress", "Мегамаркет", "Другие"]
 WELCOME_IMAGE = Path(__file__).resolve().with_name("welcome.jpg")
+
+def rubles(value):
+    return f"{value:,.2f}".replace(",", " ").replace(".", ",") + " ₽"
+
+def price_example(product, before_text, after_text, checked_text, source):
+    """Format an owner's verified, product-specific calculation without changing storage."""
+    if not product.strip() or len(product) > 160:
+        raise ValueError("Укажи название конкретного товара (до 160 символов).")
+    # Reject exponents, non-finite numbers, negative values and sub-kopeck amounts.
+    pattern = r"[0-9]{1,10}(?:[.,][0-9]{1,2})?"
+    if not re.fullmatch(pattern, before_text) or not re.fullmatch(pattern, after_text):
+        raise ValueError("Цены укажи обычными числами в рублях, не более двух знаков после запятой.")
+    before = Decimal(before_text.replace(",", "."))
+    after = Decimal(after_text.replace(",", "."))
+    if before <= 0 or after < 0 or after > before:
+        raise ValueError("Цена без кода должна быть больше нуля; цена с кодом — от нуля до исходной.")
+    try:
+        checked = date.fromisoformat(checked_text)
+        if checked.isoformat() != checked_text or checked_text > today():
+            raise ValueError
+    except ValueError:
+        raise ValueError("Укажи дату проверки цены YYYY-MM-DD, не позднее сегодняшней.") from None
+    try:
+        parsed = urlparse(source)
+        valid_source = (parsed.scheme == "https" and parsed.hostname and "." in parsed.hostname
+                        and not parsed.username and not parsed.password
+                        and not any(ch.isspace() for ch in source))
+    except ValueError:
+        valid_source = False
+    if not valid_source:
+        raise ValueError("Нужна публичная HTTPS-ссылка на конкретный товар или источник его цены.")
+    return (
+        f"Пример расчёта на {checked.strftime('%d.%m.%Y')}\n"
+        f"Товар: {product}\n"
+        f"Цена без кода: {rubles(before)}\n"
+        f"Цена с кодом (расчётно): {rubles(after)}\n"
+        f"Экономия: {rubles(before-after)}\n"
+        f"Источник цены: {source}\n"
+        "Цена может измениться. Фактическое списание проверь в корзине."
+    )
 
 def promo_text(p):
     expiry = f"\n⏳ Действует до: {escape(p['expires'])}" if p["expires"] else ""
@@ -50,7 +90,7 @@ def shop_key(shop):
 
 def subscription_key(shop):
     # Stable across known aliases, punctuation/case and database spellings.
-    canonical = ShopCatalog([]).resolve(shop) or shop
+    canonical = resolve_shop(shop) or shop
     return hashlib.sha256(normalize(canonical).encode()).hexdigest()[:32]
 
 def notification_keyboard(p):
@@ -61,7 +101,7 @@ def notification_keyboard(p):
     return kb.as_markup()
 
 def make_notifications(store, db):
-    return NotificationService(store, db, subscription_key, promo_text, notification_keyboard) if store else None
+    return NotificationService(store, db, subscription_key, promo_text, notification_keyboard, allowed_shop=allowed_shop) if store else None
 
 PAGE_SIZE = 12
 
@@ -178,13 +218,17 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
         return True
 
     async def show(message, promos, empty="Пока нет опубликованных промокодов.", back=False):
+        promos = [p for p in promos if allowed_shop(p["shop"])]
         if not promos:
             await message.answer(empty, reply_markup=back_keyboard() if back else None, parse_mode=None)
         for p in promos:
             await message.answer(promo_text(p), reply_markup=promo_keyboard(p, back=back), parse_mode="HTML")
 
     async def show_shop(message, snapshot, name):
-        canonical = snapshot.resolve(name) or name
+        canonical = snapshot.resolve(name)
+        if canonical is None:
+            await message.answer("Магазин убран из каталога или не найден. Открой /shops.", reply_markup=back_keyboard())
+            return
         if notifications and canonical in snapshot.shops:
             key = subscription_key(canonical)
             try:
@@ -275,6 +319,9 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
         if len(parts) != 3:
             return
         _, scope, suffix = parts
+        if scope in {"other", "gifts"}:
+            await render_catalog(call.message, "Этот раздел убран. Выбери магазин из нового каталога.", back_keyboard())
+            return
         if scope not in {"all", "active", *CATEGORY_LABELS} or not suffix.isascii() or not suffix.isdigit() or len(suffix) > 5:
             return
         text, markup = catalog_page(await catalog(), scope, int(suffix))
@@ -386,12 +433,14 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
 
     @dp.message(Command("latest"))
     async def latest(message: Message):
-        await show(message, await asyncio.to_thread(db.get))
+        snapshot = await catalog()
+        await show(message, await asyncio.to_thread(db.get, shops=snapshot.active_db_names()))
 
     @dp.callback_query(F.data == "latest")
     async def latest_callback(call: CallbackQuery):
         await call.answer()
-        await show(call.message, await asyncio.to_thread(db.get, limit=5))
+        snapshot = await catalog()
+        await show(call.message, await asyncio.to_thread(db.get, limit=5, shops=snapshot.active_db_names()))
 
     @dp.callback_query(F.data.startswith("shops:"))
     async def shop_page(call: CallbackQuery):
@@ -406,13 +455,10 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
         await call.answer()
         key = call.data.split(":", 1)[1]
         snapshot = await catalog()
-        # Old buttons may contain a historical database spelling or one of the
-        # original six labels. Resolve those alongside the new canonical names.
-        names = list(snapshot.shops) + LEGACY_SHOPS + [
-            n for group in snapshot.active_names.values() for n in group]
-        shop = next((name for name in names if shop_key(name) == key), None)
+        # Resolve older spellings only if they belong to the approved list.
+        shop = next((name for name in snapshot.callback_names() if shop_key(name) == key), None)
         if shop is None:
-            await call.message.answer("Магазин не найден. Открой /shops.", reply_markup=back_keyboard())
+            await call.message.answer("Магазин убран из каталога или не найден. Открой /shops.", reply_markup=back_keyboard())
             return
         await show_shop(call.message, snapshot, shop)
 
@@ -428,20 +474,32 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
         if not query or len(query) > 100:
             await message.answer("Напиши короткий запрос (до 100 символов): /search смартфон")
             return
-        await show(message, await asyncio.to_thread(db.get, query=query), "Ничего не найдено.")
+        snapshot = await catalog()
+        # A known alias should locate the store even if the database uses another spelling.
+        canonical = snapshot.resolve(query)
+        if canonical:
+            rows = await asyncio.to_thread(db.get, shops=snapshot.records(canonical))
+        else:
+            rows = await asyncio.to_thread(db.get, query=query, shops=snapshot.active_db_names())
+        await show(message, rows, "Ничего не найдено.")
 
     @dp.message(Command("add"))
     async def add(message: Message):
         if not await require_admin(message):
             return
         parts = [x.strip() for x in message.text.partition(" ")[2].split("|")]
-        if len(parts) != 6:
+        if len(parts) not in (6, 11):
             await message.answer("Формат:\n/add Магазин | КОД | скидка | условия | ссылка | YYYY-MM-DD\n"
-                                 "Добавляй только проверенные предложения. Если срока нет, оставь последнее поле пустым.")
+                                 "Если есть подтверждённая цена конкретного товара, добавь ещё пять полей:"
+                                 "\n| товар | цена без кода | расчётная цена с кодом | дата проверки YYYY-MM-DD | HTTPS-ссылка на товар"
+                                 "\nДобавляй только проверенные предложения. Если срока нет, оставь шестое поле пустым.")
             return
-        shop, code, discount, description, url, expires = parts
+        shop, code, discount, description, url, expires = parts[:6]
         if not all((shop, code, discount, description)) or any(len(v) > 500 for v in parts) or len(code) > 64:
             await message.answer("Заполни магазин, код, скидку и условия (код до 64 символов).")
+            return
+        if not allowed_shop(shop):
+            await message.answer("Этот магазин не входит в разрешённый список. Выбери популярный магазин через /shops.")
             return
         if expires:
             try:
@@ -459,6 +517,13 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
             if not valid:
                 await message.answer("Нужна обычная ссылка http:// или https://.")
                 return
+        if len(parts) == 11:
+            try:
+                example = price_example(*parts[6:])
+            except ValueError as exc:
+                await message.answer(str(exc))
+                return
+            description += "\n\n" + example
         published_at = now_us() if notifications else None
         new_id = await asyncio.to_thread(db.add, shop, code, discount, description, url, expires)
         queued_failure = False

@@ -150,12 +150,13 @@ def production_store(enabled, subscription_url, promo_url):
     return SubscriptionDB(database_url=subscription_url)
 
 class NotificationService:
-    def __init__(self, store, promo_db, canonical_key, make_text, make_markup):
+    def __init__(self, store, promo_db, canonical_key, make_text, make_markup, allowed_shop=lambda _name: True):
         self.store = store
         self.promo_db = promo_db
         self.canonical_key = canonical_key
         self.make_text = make_text
         self.make_markup = make_markup
+        self.allowed_shop = allowed_shop
         # Serialize menu consent changes, enqueue, and sends within the hosting process.
         self.lock = asyncio.Lock()
         self.retry_after = 0
@@ -169,6 +170,8 @@ class NotificationService:
             return await asyncio.to_thread(self.store.unsubscribe, chat_id, shop_key)
 
     async def enqueue(self, promo_id, shop, code, published_at):
+        if not self.allowed_shop(shop):
+            return 0
         async with self.lock:
             # Even an old alias or case-spelling of a previously published code is not new.
             prior = await asyncio.to_thread(self.promo_db.previous_shops_for_code, promo_id, code)
@@ -183,7 +186,7 @@ class NotificationService:
             if not row:
                 return False
             promo = await asyncio.to_thread(self.promo_db.get_active_by_id, row["promo_id"])
-            if not promo or self.canonical_key(promo["shop"]) != row["shop_key"]:
+            if not promo or not self.allowed_shop(promo["shop"]) or self.canonical_key(promo["shop"]) != row["shop_key"]:
                 return True
             try:
                 async with self.store.delivery_guard(row["chat_id"], row["shop_key"], row["consented_at"]) as allowed:
@@ -191,7 +194,7 @@ class NotificationService:
                         return True
                     # Re-read the promo immediately before delivery, after acquiring the consent lock.
                     current = await asyncio.to_thread(self.promo_db.get_active_by_id, row["promo_id"])
-                    if not current:
+                    if not current or not self.allowed_shop(current["shop"]):
                         return True
                     await bot.send_message(row["chat_id"], "🔔 Новый промокод выбранного магазина\n\n"+self.make_text(current),
                                            reply_markup=self.make_markup(current), parse_mode="HTML")

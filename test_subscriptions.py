@@ -208,6 +208,20 @@ class SubscriptionTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_removed_shop_cannot_subscribe_and_old_queue_cannot_send(self):
+        await self.callback("subs:on:"+shop_key("Braun"),43)
+        self.assertFalse(self.store.list(43))
+        # Simulate previously queued rows from a hypothetical old enabled version.
+        key=subscription_key("Braun")
+        await asyncio.to_thread(self.store.subscribe,43,key,"Braun")
+        promo=self.db.add("Braun","OLDUNLISTED","1%","Fixture","",None)
+        event_at=now_us()
+        await asyncio.to_thread(self.store.enqueue,promo,key,"OLDUNLISTED",event_at)
+        self.assertTrue(self.rows("subscription_outbox"))
+        await self.drain()
+        self.assertFalse(self.delivered())
+        self.assertFalse(self.rows("subscription_outbox"))
+
     async def test_consent_timestamp_prevents_late_subscriber(self):
         publication = now_us()
         await self.subscribe("Ozon",43)
