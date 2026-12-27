@@ -2,12 +2,14 @@
 import asyncio
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from datetime import datetime, timezone
 from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.client.session.base import BaseSession
-from aiogram.methods import SendMessage, AnswerCallbackQuery, EditMessageReplyMarkup
-from aiogram.types import Message
+from aiogram.methods import SendMessage, SendPhoto, AnswerCallbackQuery, EditMessageReplyMarkup
+from aiogram.types import Message, FSInputFile
 from aiohttp.test_utils import TestClient, TestServer
 from promo_db import PromoDB
 from trial_bot import make_dispatcher, make_app, shop_key
@@ -18,10 +20,21 @@ class FakeTelegram(BaseSession):
     def __init__(self):
         super().__init__()
         self.sent = []
+        self.reject_photo = False
+        self.photo_bytes = []
     async def close(self):
         pass
     async def make_request(self, bot, method, timeout=None):
         self.sent.append(method)
+        if isinstance(method, SendPhoto):
+            if self.reject_photo:
+                raise TelegramBadRequest(method=method, message="test photo failure")
+            if not isinstance(method.photo, FSInputFile):
+                raise AssertionError("Expected a local welcome image")
+            self.photo_bytes.append(b"".join([chunk async for chunk in method.photo.read(bot)]))
+            return Message.model_validate({"message_id": 1001, "date": 1700000000,
+                "chat": {"id": method.chat_id, "type": "private"},
+                "photo": [{"file_id": "test", "file_unique_id": "test", "width": 640, "height": 360}]})
         if isinstance(method, SendMessage):
             return Message.model_validate({"message_id": 1000, "date": 1700000000,
                 "chat": {"id": method.chat_id, "type": "private"}, "text": method.text})
@@ -69,6 +82,33 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         n = len(self.session.sent)
         self.assertEqual((await self.post("/start", chat_type="group")).status, 200)
         self.assertEqual(len(self.session.sent), n)
+
+    async def test_start_welcome_image_and_menu(self):
+        for uid in (42, 43):
+            self.session.sent.clear()
+            self.assertEqual((await self.post("/start", uid=uid)).status, 200)
+            self.assertEqual([type(m) for m in self.session.sent], [SendPhoto, SendMessage])
+            self.assertTrue(self.session.photo_bytes[-1].startswith(b"\xff\xd8"))
+            self.assertTrue(self.session.photo_bytes[-1].endswith(b"\xff\xd9"))
+            menu = self.session.sent[-1]
+            self.assertIn("Промокоды 24/7", menu.text)
+            self.assertEqual("/add" in menu.text, uid == 42)
+            self.assertIsNotNone(menu.reply_markup)
+
+    async def test_start_photo_failure_falls_back_to_menu(self):
+        self.session.reject_photo = True
+        with self.assertLogs("trial_bot", level="WARNING"):
+            self.assertEqual((await self.post("/start", uid=43)).status, 200)
+        self.assertEqual([type(m) for m in self.session.sent], [SendPhoto, SendMessage])
+        self.assertIn("Бесплатно для всех", self.session.sent[-1].text)
+        self.assertIsNotNone(self.session.sent[-1].reply_markup)
+
+    async def test_start_missing_image_falls_back_to_menu(self):
+        missing = Path(self.temp.name) / "missing.jpg"
+        with patch("trial_bot.WELCOME_IMAGE", missing):
+            self.assertEqual((await self.post("/start", uid=43)).status, 200)
+        self.assertEqual([type(m) for m in self.session.sent], [SendMessage])
+        self.assertIsNotNone(self.session.sent[-1].reply_markup)
 
     async def test_menu_add_search_remove_and_persistence(self):
         self.assertEqual((await self.post("/start")).status, 200)

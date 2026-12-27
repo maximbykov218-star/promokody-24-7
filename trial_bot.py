@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 from datetime import date
+from pathlib import Path
 from collections import OrderedDict, deque
 from time import monotonic
 from html import escape
@@ -14,7 +15,8 @@ from urllib.parse import urlparse
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, CopyTextButton, BotCommand
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, CopyTextButton, BotCommand, FSInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from dotenv import load_dotenv
@@ -22,6 +24,7 @@ from promo_db import PromoDB, today
 from discovery import Discovery
 
 SHOPS = ["Ozon", "Wildberries", "Яндекс Маркет", "AliExpress", "Мегамаркет", "Другие"]
+WELCOME_IMAGE = Path(__file__).resolve().with_name("welcome.jpg")
 
 def promo_text(p):
     expiry = f"\n⏳ Действует до: {escape(p['expires'])}" if p["expires"] else ""
@@ -129,6 +132,12 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None):
             text += "\n\n🔐 <b>Меню владельца</b>\n/add — добавить код\n/remove — скрыть код\n/stats — статистика каталога\n/find — проверить источник\n/candidates — найденные коды"
             if disposable:
                 text += "\n⚠️ Локальная демо-база может очиститься при перезапуске."
+        try:
+            if WELCOME_IMAGE.is_file():
+                await message.answer_photo(FSInputFile(WELCOME_IMAGE))
+        except (OSError, TelegramAPIError) as exc:
+            # The normal text menu remains available if a photo cannot be uploaded.
+            logging.getLogger(__name__).warning("Welcome image unavailable (%s)", type(exc).__name__)
         await message.answer(text, reply_markup=shop_keyboard(await catalog()), parse_mode="HTML")
 
     @dp.message(Command("shops"))
