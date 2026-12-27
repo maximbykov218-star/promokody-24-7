@@ -48,6 +48,40 @@ class PromoDB:
                 UNIQUE (shop, code)
             )""")
 
+    def init_discovery(self):
+        with self.connect() as conn:
+            self.execute(conn, """CREATE TABLE IF NOT EXISTS promo_candidates (
+                coupon_id TEXT PRIMARY KEY, shop TEXT NOT NULL, code TEXT NOT NULL,
+                discount TEXT NOT NULL, description TEXT NOT NULL, url TEXT,
+                expires_at TEXT NOT NULL, found_at TEXT NOT NULL
+            )""")
+            self.execute(conn, """CREATE TABLE IF NOT EXISTS promo_source_state (
+                source TEXT PRIMARY KEY, checked_at TEXT NOT NULL
+            )""")
+
+    def replace_candidates(self, rows, checked_at):
+        # Only a successfully parsed complete feed may replace the candidate cache.
+        with self.connect() as conn:
+            self.execute(conn, "DELETE FROM promo_candidates")
+            for row in rows:
+                self.execute(conn, """INSERT INTO promo_candidates
+                  (coupon_id,shop,code,discount,description,url,expires_at,found_at)
+                  VALUES (?,?,?,?,?,?,?,?)""", (*row, checked_at))
+            self.execute(conn, """INSERT INTO promo_source_state (source,checked_at)
+                VALUES ('admitad',?)
+                ON CONFLICT (source) DO UPDATE SET checked_at=excluded.checked_at""", (checked_at,))
+
+    def candidates_last_sync(self):
+        with self.connect() as conn:
+            row = self.execute(conn, "SELECT checked_at FROM promo_source_state WHERE source='admitad'").fetchone()
+            return row["checked_at"] if row else None
+
+    def candidates(self, limit=5, offset=0):
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with self.connect() as conn:
+            return self.execute(conn, """SELECT * FROM promo_candidates WHERE expires_at >= ?
+                ORDER BY expires_at, coupon_id LIMIT ? OFFSET ?""", (now,limit,offset)).fetchall()
+
     def get(self, shop=None, query=None, limit=10):
         clauses = [ACTIVE]
         args = [today()]

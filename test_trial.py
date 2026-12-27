@@ -132,6 +132,16 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         await self.post("/latest",uid=89)
         self.assertEqual(n+1,len(self.session.sent))
 
+    async def test_discovery_commands_admin_only(self):
+        await self.post("/find", uid=43)
+        self.assertIn("только владельцу",self.session.sent[-1].text)
+        await self.post("/candidates", uid=43)
+        self.assertIn("только владельцу",self.session.sent[-1].text)
+        await self.post("/find",uid=42)
+        self.assertIn("не подключён",self.session.sent[-1].text)
+        await self.post("/candidates",uid=42)
+        self.assertIn("нет актуальных кандидатов",self.session.sent[-1].text)
+
     async def test_shop_callback(self):
         self.db.add("Ozon","TEST","1%","Test", "", None)
         data = {"update_id": 999, "callback_query": {"id":"cb", "from":{"id":43,"is_bot":False,"first_name":"Test"},

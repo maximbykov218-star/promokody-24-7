@@ -1,5 +1,6 @@
 """Public beta with owner-only catalog administration and no persisted visitor data."""
 import asyncio
+from contextlib import suppress
 import logging
 import hashlib
 import os
@@ -18,6 +19,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from dotenv import load_dotenv
 from promo_db import PromoDB, today
+from discovery import Discovery
 
 SHOPS = ["Ozon", "Wildberries", "Яндекс Маркет", "AliExpress", "Мегамаркет", "Другие"]
 
@@ -89,7 +91,7 @@ class AccessAndRateLimit(BaseMiddleware):
             self.recent[user_id] = times
         return await handler(event, data)
 
-def make_dispatcher(db, admins, disposable=False, public=True):
+def make_dispatcher(db, admins, disposable=False, public=True, discovery=None):
     dp = Dispatcher()
     public = public and not disposable
     access = AccessAndRateLimit(admins, public)
@@ -124,7 +126,7 @@ def make_dispatcher(db, admins, disposable=False, public=True):
                   "Каталог пополняется вручную: публикуем только проверенные предложения. "
                   "Если кодов нет, загляни позже. Условия акции проверяй в магазине.")
         if is_admin(message):
-            text += "\n\n🔐 <b>Меню владельца</b>\n/add — добавить код\n/remove — скрыть код\n/stats — статистика каталога"
+            text += "\n\n🔐 <b>Меню владельца</b>\n/add — добавить код\n/remove — скрыть код\n/stats — статистика каталога\n/find — проверить источник\n/candidates — найденные коды"
             if disposable:
                 text += "\n⚠️ Локальная демо-база может очиститься при перезапуске."
         await message.answer(text, reply_markup=shop_keyboard(await catalog()), parse_mode="HTML")
@@ -218,6 +220,49 @@ def make_dispatcher(db, admins, disposable=False, public=True):
         found = await asyncio.to_thread(db.deactivate, *parts)
         await message.answer("Код скрыт." if found else "Активный код не найден.")
 
+    async def show_candidates(message, offset=0):
+        rows = await asyncio.to_thread(db.candidates, 5, offset)
+        if not rows:
+            await message.answer("В списке на проверку пока нет актуальных кандидатов.")
+            return
+        checked = await asyncio.to_thread(db.candidates_last_sync)
+        lines = ["🔎 <b>Кандидаты из Admitad (не опубликованы)</b>" +
+                 (f"\nПоследняя загрузка: {escape(checked)}" if checked else "")]
+        for p in rows:
+            line = (f"\n🏪 {escape(p['shop'])} — <code>{escape(p['code'])}</code>"
+                    f"\n{escape(p['discount'])} • до {escape(p['expires_at'][:10])} (UTC)"
+                    f"\n{escape(p['description'])}")
+            if p["url"]:
+                line += f"\nОфициальный сайт: {escape(p['url'])}"
+            lines.append(line)
+        # Send as separate messages to avoid Telegram length limit.
+        await message.answer(lines[0], parse_mode="HTML")
+        for line in lines[1:]:
+            await message.answer(line, parse_mode="HTML")
+        await message.answer("Это данные источника, не проверка покупки. Перед /add проверь условия и разрешение размещения. Следующие 5: /candidates " + str(offset+5))
+
+    @dp.message(Command("find"))
+    async def find(message: Message):
+        if not await require_admin(message):
+            return
+        if discovery is None or not discovery.configured:
+            await message.answer("Источник пока не подключён. Нужна CSV-выгрузка Admitad для вашей площадки.")
+            return
+        await message.answer("Ищу новые промокоды в разрешённой выгрузке.")
+        result = await discovery.refresh(force=True)
+        await message.answer(result)
+        await show_candidates(message)
+
+    @dp.message(Command("candidates"))
+    async def candidates(message: Message):
+        if not await require_admin(message):
+            return
+        offset_text = message.text.partition(" ")[2].strip()
+        if offset_text and (not offset_text.isdigit() or len(offset_text)>5):
+            await message.answer("Формат: /candidates или /candidates 5")
+            return
+        await show_candidates(message, offset=int(offset_text or 0))
+
     @dp.message(Command("stats"))
     async def stats(message: Message):
         if not await require_admin(message):
@@ -230,7 +275,7 @@ def make_dispatcher(db, admins, disposable=False, public=True):
         await message.answer("Нажми /start, чтобы открыть меню.")
     return dp
 
-def make_app(bot, dp, db, secret, public_url=None):
+def make_app(bot, dp, db, secret, public_url=None, discovery=None):
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,256}", secret):
         raise ValueError("WEBHOOK_SECRET must be 20–256 letters, digits, hyphens or underscores")
     app = web.Application(client_max_size=1024**2)
@@ -238,8 +283,11 @@ def make_app(bot, dp, db, secret, public_url=None):
     async def health(_request):
         return web.json_response({"status": "ok"})
 
+    worker = None
     async def startup(bot: Bot):
+        nonlocal worker
         await asyncio.to_thread(db.init)
+        await asyncio.to_thread(db.init_discovery)
         # Registration is explicit at actual service launch, not during local tests.
         if public_url:
             await bot.set_webhook(public_url.rstrip("/") + "/telegram",
@@ -257,7 +305,17 @@ def make_app(bot, dp, db, secret, public_url=None):
                 ])
             except Exception:
                 logging.warning("Не удалось обновить список команд Telegram.")
+        if discovery and discovery.configured:
+            worker = asyncio.create_task(discovery.run())
+
+    async def stop_worker():
+        if worker:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+
     dp.startup.register(startup)
+    dp.shutdown.register(stop_worker)
     app.router.add_get("/healthz", health)
     app.router.add_get("/", health)
     SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=secret,
@@ -285,8 +343,9 @@ def main():
         raise RuntimeError("Set DATABASE_URL for durable data, or explicitly set DISPOSABLE_DEMO=1.")
     db = PromoDB(url, os.environ.get("DB_PATH", "trial-promos.db"))
     bot = Bot(token)
-    dp = make_dispatcher(db, admins, disposable=not bool(url), public=os.getenv("PUBLIC_MODE", "1") != "0")
-    web.run_app(make_app(bot, dp, db, secret, public_url), host="0.0.0.0",
+    discovery = Discovery(db, os.getenv("ADMITAD_FEED_URL", ""))
+    dp = make_dispatcher(db, admins, disposable=not bool(url), public=os.getenv("PUBLIC_MODE", "1") != "0", discovery=discovery)
+    web.run_app(make_app(bot, dp, db, secret, public_url, discovery), host="0.0.0.0",
                 port=int(os.environ.get("PORT", "10000")))
 
 if __name__ == "__main__":
