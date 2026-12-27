@@ -104,14 +104,28 @@ class PromoDB:
         if expires:
             expires = date.fromisoformat(expires).isoformat()
         with self.connect() as conn:
-            self.execute(conn, """INSERT INTO trial_promos
+            row = self.execute(conn, """INSERT INTO trial_promos
                 (shop,code,discount,description,url,expires,created_at)
                 VALUES (?,?,?,?,?,?,?)
-                ON CONFLICT (shop, code) DO UPDATE SET
-                  discount=excluded.discount, description=excluded.description,
-                  url=excluded.url, expires=excluded.expires, active=1
+                ON CONFLICT (shop, code) DO NOTHING RETURNING id
                 """, (shop,code,discount,description,url,expires or None,
-                datetime.now(timezone.utc).isoformat()))
+                datetime.now(timezone.utc).isoformat())).fetchone()
+            if row:
+                return row["id"]
+            self.execute(conn, """UPDATE trial_promos SET discount=?, description=?, url=?, expires=?, active=1
+                WHERE shop=? AND code=?""", (discount,description,url,expires or None,shop,code))
+            return None
+
+    def get_active_by_id(self, promo_id):
+        with self.connect() as conn:
+            return self.execute(conn, "SELECT * FROM trial_promos WHERE id=? AND "+ACTIVE,
+                                (promo_id,today())).fetchone()
+
+    def previous_shops_for_code(self, promo_id, code):
+        # Read publication history for alias/case duplicates, even inactive records.
+        with self.connect() as conn:
+            rows = self.execute(conn, "SELECT shop,code FROM trial_promos WHERE id<>?", (promo_id,)).fetchall()
+        return [r["shop"] for r in rows if r["code"].casefold()==code.casefold()]
 
     def shop_names(self):
         with self.connect() as conn:

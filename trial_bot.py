@@ -22,7 +22,8 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from dotenv import load_dotenv
 from promo_db import PromoDB, today
 from discovery import Discovery
-from shop_catalog import ShopCatalog, CATEGORY_LABELS
+from shop_catalog import ShopCatalog, CATEGORY_LABELS, normalize
+from subscriptions import NotificationService, production_store, now_us
 
 LEGACY_SHOPS = ["Ozon", "Wildberries", "Яндекс Маркет", "AliExpress", "Мегамаркет", "Другие"]
 WELCOME_IMAGE = Path(__file__).resolve().with_name("welcome.jpg")
@@ -47,6 +48,21 @@ def promo_keyboard(p, back=False):
 def shop_key(shop):
     return hashlib.sha256(shop.encode()).hexdigest()[:20]
 
+def subscription_key(shop):
+    # Stable across known aliases, punctuation/case and database spellings.
+    canonical = ShopCatalog([]).resolve(shop) or shop
+    return hashlib.sha256(normalize(canonical).encode()).hexdigest()[:32]
+
+def notification_keyboard(p):
+    kb = InlineKeyboardBuilder.from_markup(promo_keyboard(p))
+    kb.row(InlineKeyboardButton(text="🔕 Отключить уведомления магазина",
+                               callback_data=f"subs:off:{subscription_key(p['shop'])}"))
+    kb.row(InlineKeyboardButton(text="🔔 Мои подписки", callback_data="subs:home"))
+    return kb.as_markup()
+
+def make_notifications(store, db):
+    return NotificationService(store, db, subscription_key, promo_text, notification_keyboard) if store else None
+
 PAGE_SIZE = 12
 
 def catalog_home_keyboard(catalog):
@@ -57,6 +73,7 @@ def catalog_home_keyboard(catalog):
     for scope, label in CATEGORY_LABELS.items():
         kb.button(text=label, callback_data=f"catalog:{scope}:0")
     kb.adjust(1, 2, 2, 2, 2, 2, 2, 2)
+    kb.row(InlineKeyboardButton(text="🔔 Мои подписки", callback_data="subs:home"))
     kb.row(InlineKeyboardButton(text="🔥 Новые промокоды", callback_data="latest"))
     return kb.as_markup()
 
@@ -134,7 +151,7 @@ class AccessAndRateLimit(BaseMiddleware):
             self.recent[user_id] = times
         return await handler(event, data)
 
-def make_dispatcher(db, admins, disposable=False, public=True, discovery=None):
+def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, notifications=None):
     dp = Dispatcher()
     public = public and not disposable
     access = AccessAndRateLimit(admins, public)
@@ -168,6 +185,25 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None):
 
     async def show_shop(message, snapshot, name):
         canonical = snapshot.resolve(name) or name
+        if notifications and canonical in snapshot.shops:
+            key = subscription_key(canonical)
+            try:
+                subscribed = await asyncio.to_thread(notifications.store.is_subscribed, message.chat.id, key)
+                kb = InlineKeyboardBuilder()
+                if subscribed:
+                    kb.button(text="🔕 Отписаться", callback_data=f"subs:off:{key}")
+                else:
+                    kb.button(text="🔔 Подписаться на новые промокоды", callback_data=f"subs:on:{shop_key(canonical)}")
+                kb.button(text="🔔 Мои подписки", callback_data="subs:home")
+                kb.adjust(1)
+                text = (f"{canonical} — уведомления включены." if subscribed else
+                        f"Хочешь получать сообщения о новых опубликованных промокодах магазина {canonical}? "
+                        "Нажимая «Подписаться», ты соглашаешься на эти уведомления в Telegram. "
+                        "Мы сохраняем только ID чата, выбранный магазин и время согласия, необходимые для рассылки. "
+                        "Отключить уведомления можно в любой момент в «Мои подписки».")
+                await message.answer(text, reply_markup=kb.as_markup(), parse_mode=None)
+            except Exception:
+                logging.getLogger(__name__).warning("Subscription menu temporarily unavailable")
         rows = []
         for db_name in snapshot.records(canonical):
             rows.extend(await asyncio.to_thread(db.get, shop=db_name))
@@ -244,6 +280,110 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None):
         text, markup = catalog_page(await catalog(), scope, int(suffix))
         await render_catalog(call.message, text, markup)
 
+    async def subscriptions_menu(message, page=0, edit=False):
+        if not notifications:
+            text = "Уведомления пока не активированы. Каталог и поиск промокодов по-прежнему доступны."
+            markup = back_keyboard()
+        else:
+            try:
+                rows = await asyncio.to_thread(notifications.store.list, message.chat.id)
+            except Exception:
+                logging.getLogger(__name__).warning("Subscription list temporarily unavailable")
+                await message.answer("Подписки временно недоступны. Попробуй позже.", reply_markup=back_keyboard())
+                return
+            kb = InlineKeyboardBuilder()
+            last = max(0,(len(rows)-1)//PAGE_SIZE)
+            page = max(0,min(page,last))
+            for row in rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]:
+                kb.button(text=("🔕 "+row["shop_name"])[:60], callback_data=f"subs:off:{row['shop_key']}")
+            kb.adjust(1)
+            nav = []
+            if page:
+                nav.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"subs:page:{page-1}"))
+            if page < last:
+                nav.append(InlineKeyboardButton(text="Далее ▶️", callback_data=f"subs:page:{page+1}"))
+            if nav:
+                kb.row(*nav)
+            if rows:
+                kb.row(InlineKeyboardButton(text="🔕 Отключить все подписки", callback_data="subs:clear"))
+            kb.row(InlineKeyboardButton(text="➕ Выбрать магазины", callback_data="catalog:home"))
+            markup = kb.as_markup()
+            text = (f"🔔 Мои подписки: {len(rows)}. Страница {page+1}/{last+1}.\n"
+                    "Уведомления приходят только о новых кодах выбранных магазинов. "
+                    "Нажми магазин, чтобы отключить его уведомления." if rows else
+                    "🔔 Мои подписки\nПока подписок нет. Выбери магазин в каталоге и включи уведомления о новых промокодах.")
+        if edit:
+            await render_catalog(message,text,markup)
+        else:
+            await message.answer(text,reply_markup=markup,parse_mode=None)
+
+    @dp.message(Command("subscriptions"))
+    async def subscriptions_command(message: Message):
+        await subscriptions_menu(message)
+
+    @dp.callback_query(F.data == "subs:home")
+    async def subscriptions_home(call: CallbackQuery):
+        await call.answer()
+        await subscriptions_menu(call.message, edit=True)
+
+    @dp.callback_query(F.data.startswith("subs:page:"))
+    async def subscriptions_page(call: CallbackQuery):
+        await call.answer()
+        suffix = call.data.split(":")[-1]
+        if suffix.isascii() and suffix.isdigit() and len(suffix) <= 5:
+            await subscriptions_menu(call.message, int(suffix), edit=True)
+
+    @dp.callback_query(F.data.startswith("subs:on:"))
+    async def subscription_on(call: CallbackQuery):
+        await call.answer()
+        if not notifications:
+            await subscriptions_menu(call.message)
+            return
+        snapshot = await catalog()
+        key = call.data.split(":")[-1]
+        name = next((name for name in snapshot.shops if shop_key(name)==key), None)
+        if not name:
+            await call.message.answer("Магазин не найден. Открой /shops.", reply_markup=back_keyboard())
+            return
+        try:
+            await notifications.subscribe(call.message.chat.id,subscription_key(name),name)
+        except Exception:
+            logging.getLogger(__name__).warning("Could not save subscription")
+            await call.message.answer("Не удалось включить уведомления. Попробуй позже.")
+            return
+        await subscriptions_menu(call.message,edit=True)
+
+    @dp.callback_query(F.data.startswith("subs:off:"))
+    async def subscription_off(call: CallbackQuery):
+        await call.answer()
+        if not notifications:
+            await subscriptions_menu(call.message)
+            return
+        key = call.data.split(":")[-1]
+        if not re.fullmatch(r"[a-f0-9]{32}", key):
+            return
+        try:
+            await notifications.unsubscribe(call.message.chat.id,key)
+        except Exception:
+            logging.getLogger(__name__).warning("Could not remove subscription")
+            await call.message.answer("Не удалось отключить уведомления. Попробуй ещё раз.")
+            return
+        await subscriptions_menu(call.message,edit=True)
+
+    @dp.callback_query(F.data == "subs:clear")
+    async def subscription_clear(call: CallbackQuery):
+        await call.answer()
+        if not notifications:
+            await subscriptions_menu(call.message)
+            return
+        try:
+            await notifications.unsubscribe(call.message.chat.id)
+        except Exception:
+            logging.getLogger(__name__).warning("Could not remove subscriptions")
+            await call.message.answer("Не удалось отключить все уведомления. Попробуй ещё раз.")
+            return
+        await subscriptions_menu(call.message,edit=True)
+
     @dp.message(Command("latest"))
     async def latest(message: Message):
         await show(message, await asyncio.to_thread(db.get))
@@ -319,8 +459,18 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None):
             if not valid:
                 await message.answer("Нужна обычная ссылка http:// или https://.")
                 return
-        await asyncio.to_thread(db.add, shop, code, discount, description, url, expires)
-        await message.answer("✅ Код сохранён в каталоге. Проверка действительности — вручную.")
+        published_at = now_us() if notifications else None
+        new_id = await asyncio.to_thread(db.add, shop, code, discount, description, url, expires)
+        queued_failure = False
+        if notifications and new_id is not None:
+            try:
+                await notifications.enqueue(new_id, shop, code, published_at)
+            except Exception:
+                # The public catalog is the source of truth; never replay an uncertain event.
+                queued_failure = True
+                logging.getLogger(__name__).warning("New promo saved; subscription enqueue unavailable")
+        await message.answer("✅ Код сохранён в каталоге. Проверка действительности — вручную." +
+                             (" Уведомления по этому коду не подтверждены." if queued_failure else ""))
 
     @dp.message(Command("remove"))
     async def remove(message: Message):
@@ -330,7 +480,11 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None):
         if len(parts) != 2 or not all(parts):
             await message.answer("Формат: /remove Магазин | КОД")
             return
-        found = await asyncio.to_thread(db.deactivate, *parts)
+        if notifications:
+            async with notifications.lock:
+                found = await asyncio.to_thread(db.deactivate, *parts)
+        else:
+            found = await asyncio.to_thread(db.deactivate, *parts)
         await message.answer("Код скрыт." if found else "Активный код не найден.")
 
     async def show_candidates(message, offset=0):
@@ -380,15 +534,16 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None):
     async def stats(message: Message):
         if not await require_admin(message):
             return
-        await message.answer(f"🎟 Активных промокодов: {await asyncio.to_thread(db.count)}\n"
-                             "Личные данные пользователей не сохраняются.")
+        await message.answer(f"🎟 Активных промокодов: {await asyncio.to_thread(db.count)}\n" +
+                             ("ID чатов сохраняются только в отдельной базе при подписке на уведомления."
+                              if notifications else "Личные данные пользователей не сохраняются."))
 
     @dp.message()
     async def fallback(message: Message):
         await message.answer("Нажми /start, чтобы открыть меню.")
     return dp
 
-def make_app(bot, dp, db, secret, public_url=None, discovery=None):
+def make_app(bot, dp, db, secret, public_url=None, discovery=None, notifications=None):
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,256}", secret):
         raise ValueError("WEBHOOK_SECRET must be 20–256 letters, digits, hyphens or underscores")
     app = web.Application(client_max_size=1024**2)
@@ -397,10 +552,13 @@ def make_app(bot, dp, db, secret, public_url=None, discovery=None):
         return web.json_response({"status": "ok"})
 
     worker = None
+    notification_worker = None
     async def startup(bot: Bot):
-        nonlocal worker
+        nonlocal worker, notification_worker
         await asyncio.to_thread(db.init)
         await asyncio.to_thread(db.init_discovery)
+        if notifications:
+            await asyncio.to_thread(notifications.store.init)
         # Registration is explicit at actual service launch, not during local tests.
         if public_url:
             await bot.set_webhook(public_url.rstrip("/") + "/telegram",
@@ -415,17 +573,21 @@ def make_app(bot, dp, db, secret, public_url=None, discovery=None):
                     BotCommand(command="shops", description="Каталог и поиск магазинов"),
                     BotCommand(command="latest", description="Свежие промокоды"),
                     BotCommand(command="search", description="Поиск по каталогу"),
+                    BotCommand(command="subscriptions", description="Мои подписки"),
                 ])
             except Exception:
                 logging.warning("Не удалось обновить список команд Telegram.")
         if discovery and discovery.configured:
             worker = asyncio.create_task(discovery.run())
+        if notifications:
+            notification_worker = asyncio.create_task(notifications.run(bot))
 
     async def stop_worker():
-        if worker:
-            worker.cancel()
-            with suppress(asyncio.CancelledError):
-                await worker
+        for task in (worker, notification_worker):
+            if task:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
 
     dp.startup.register(startup)
     dp.shutdown.register(stop_worker)
@@ -457,8 +619,14 @@ def main():
     db = PromoDB(url, os.environ.get("DB_PATH", "trial-promos.db"))
     bot = Bot(token)
     discovery = Discovery(db, os.getenv("ADMITAD_FEED_URL", ""))
-    dp = make_dispatcher(db, admins, disposable=not bool(url), public=os.getenv("PUBLIC_MODE", "1") != "0", discovery=discovery)
-    web.run_app(make_app(bot, dp, db, secret, public_url, discovery), host="0.0.0.0",
+    # Disabled by default. Never use DATABASE_URL or local SQLite as a fallback.
+    public_mode = os.getenv("PUBLIC_MODE", "1") != "0"
+    store = production_store(os.getenv("SUBSCRIPTIONS_ENABLED", "0") if public_mode else "0",
+                             os.getenv("SUBSCRIPTIONS_DATABASE_URL", ""), url)
+    notifications = make_notifications(store, db)
+    dp = make_dispatcher(db, admins, disposable=not bool(url), public=public_mode,
+                         discovery=discovery, notifications=notifications)
+    web.run_app(make_app(bot, dp, db, secret, public_url, discovery, notifications), host="0.0.0.0",
                 port=int(os.environ.get("PORT", "10000")))
 
 if __name__ == "__main__":
