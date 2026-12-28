@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command, CommandStart
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, CopyTextButton, BotCommand, FSInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
@@ -158,6 +158,16 @@ def catalog_page(catalog, scope, page):
         text += "\n✅ — есть опубликованный активный промокод."
     return text, shop_keyboard(catalog, names, page, scope)
 
+async def acknowledge_callback(call, *args, **kwargs):
+    """Navigation must still work when a delayed callback cannot be acknowledged."""
+    try:
+        await call.answer(*args, **kwargs)
+    except TelegramBadRequest as exc:
+        error = str(exc).casefold()
+        if "query is too old" not in error and "query id is invalid" not in error:
+            raise
+        logging.getLogger(__name__).info("Callback acknowledgement expired; continuing handler")
+
 class AccessAndRateLimit(BaseMiddleware):
     """Only direct chats, public reads when enabled; bounded temporary rate counters."""
     def __init__(self, admins, public):
@@ -185,7 +195,7 @@ class AccessAndRateLimit(BaseMiddleware):
             if len(times) >= 6:
                 self.recent[user_id] = times
                 if isinstance(event, CallbackQuery):
-                    await event.answer("Слишком часто. Попробуй через несколько секунд.")
+                    await acknowledge_callback(event, "Слишком часто. Попробуй через несколько секунд.")
                 return None
             times.append(now)
             self.recent[user_id] = times
@@ -301,20 +311,20 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
 
     @dp.callback_query(F.data == "catalog:home")
     async def catalog_home(call: CallbackQuery):
-        await call.answer()
+        await acknowledge_callback(call)
         snapshot = await catalog()
         await render_catalog(call.message, catalog_title(snapshot), catalog_home_keyboard(snapshot))
 
     @dp.callback_query(F.data == "catalog:search")
     async def catalog_search(call: CallbackQuery):
-        await call.answer()
+        await acknowledge_callback(call)
         await call.message.answer("Чтобы найти магазин, отправь /shops и его название. Например:\n"
                                   "/shops Озон\n/shops Wildberries\n/shops Ситилинк",
                                   reply_markup=back_keyboard())
 
     @dp.callback_query(F.data.startswith("catalog:"))
     async def selected_catalog_page(call: CallbackQuery):
-        await call.answer()
+        await acknowledge_callback(call)
         parts = call.data.split(":")
         if len(parts) != 3:
             return
@@ -371,19 +381,19 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
 
     @dp.callback_query(F.data == "subs:home")
     async def subscriptions_home(call: CallbackQuery):
-        await call.answer()
+        await acknowledge_callback(call)
         await subscriptions_menu(call.message, edit=True)
 
     @dp.callback_query(F.data.startswith("subs:page:"))
     async def subscriptions_page(call: CallbackQuery):
-        await call.answer()
+        await acknowledge_callback(call)
         suffix = call.data.split(":")[-1]
         if suffix.isascii() and suffix.isdigit() and len(suffix) <= 5:
             await subscriptions_menu(call.message, int(suffix), edit=True)
 
     @dp.callback_query(F.data.startswith("subs:on:"))
     async def subscription_on(call: CallbackQuery):
-        await call.answer()
+        await acknowledge_callback(call)
         if not notifications:
             await subscriptions_menu(call.message)
             return
@@ -403,7 +413,7 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
 
     @dp.callback_query(F.data.startswith("subs:off:"))
     async def subscription_off(call: CallbackQuery):
-        await call.answer()
+        await acknowledge_callback(call)
         if not notifications:
             await subscriptions_menu(call.message)
             return
@@ -420,7 +430,7 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
 
     @dp.callback_query(F.data == "subs:clear")
     async def subscription_clear(call: CallbackQuery):
-        await call.answer()
+        await acknowledge_callback(call)
         if not notifications:
             await subscriptions_menu(call.message)
             return
@@ -439,21 +449,21 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
 
     @dp.callback_query(F.data == "latest")
     async def latest_callback(call: CallbackQuery):
-        await call.answer()
+        await acknowledge_callback(call)
         snapshot = await catalog()
         await show(call.message, await asyncio.to_thread(db.get, limit=5, shops=snapshot.active_db_names()))
 
     @dp.callback_query(F.data.startswith("shops:"))
     async def shop_page(call: CallbackQuery):
         suffix = call.data.split(":", 1)[1]
-        await call.answer()
+        await acknowledge_callback(call)
         if suffix.isascii() and suffix.isdigit() and len(suffix) <= 5:
             text, markup = catalog_page(await catalog(), "all", int(suffix))
             await render_catalog(call.message, text, markup)
 
     @dp.callback_query(F.data.startswith("shopid:"))
     async def shop_by_id(call: CallbackQuery):
-        await call.answer()
+        await acknowledge_callback(call)
         key = call.data.split(":", 1)[1]
         snapshot = await catalog()
         # Resolve older spellings only if they belong to the approved list.
@@ -465,7 +475,7 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
 
     @dp.callback_query(F.data.startswith("shop:"))
     async def shop_callback(call: CallbackQuery):
-        await call.answer()
+        await acknowledge_callback(call)
         shop = call.data.split(":", 1)[1]
         await show_shop(call.message, await catalog(), shop)
 

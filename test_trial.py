@@ -22,6 +22,7 @@ class FakeTelegram(BaseSession):
         super().__init__()
         self.sent = []
         self.reject_photo = False
+        self.expire_callbacks = False
         self.photo_bytes = []
     async def close(self):
         pass
@@ -39,6 +40,8 @@ class FakeTelegram(BaseSession):
         if isinstance(method, SendMessage):
             return Message.model_validate({"message_id": 1000, "date": 1700000000,
                 "chat": {"id": method.chat_id, "type": "private"}, "text": method.text})
+        if isinstance(method, AnswerCallbackQuery) and self.expire_callbacks:
+            raise TelegramBadRequest(method=method, message="query is too old and response timeout expired or query ID is invalid")
         if isinstance(method, (AnswerCallbackQuery, EditMessageReplyMarkup, EditMessageText)):
             return True
         raise AssertionError(f"Unexpected Telegram call: {type(method).__name__}")
@@ -85,6 +88,17 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
 
     def buttons(self):
         return {b.callback_data: b.text for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row}
+
+    async def test_expired_callback_ack_still_opens_menu_and_shop(self):
+        self.session.expire_callbacks = True
+        self.assertEqual((await self.callback("catalog:all:0", uid=43)).status, 200)
+        self.assertIsInstance(self.session.sent[-1], EditMessageText)
+        self.assertIn("Все магазины", self.session.sent[-1].text)
+        self.assertEqual((await self.callback("shopid:" + shop_key("Pizza Mia"), uid=43)).status, 200)
+        self.assertIsInstance(self.session.sent[-1], SendMessage)
+        self.assertIn("Pizza Mia", self.session.sent[-1].text)
+        self.assertEqual((await self.callback("latest", uid=43)).status, 200)
+        self.assertIsInstance(self.session.sent[-1], SendMessage)
 
     async def test_health_and_auth(self):
         self.assertEqual((await self.client.get("/healthz")).status, 200)
