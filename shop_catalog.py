@@ -9,73 +9,34 @@ from dataclasses import dataclass
 # Names and alternative spellings; no URLs, affiliate links, or assumed offers.
 CATEGORY_DEFINITIONS = (
     ("market", "🛍 Маркетплейсы", (
-        "Ozon|Озон", "Wildberries|Вайлдберриз|Вайлдберрис|WB|ВБ",
-        "Яндекс Маркет|Yandex Market|Яндекс.Маркет", "Мегамаркет|Megamarket|СберМегаМаркет",
-        "AliExpress|Алиэкспресс|Али",
+        "Ozon|Озон", "Wildberries|Вайлдберриз|Вайлдберрис|WB|ВБ|Валберис|Валберриз",
     )),
     ("food", "🛒 Продукты и доставка", (
         "Лента|Lenta|Гипер Лента", "Магнит|Magnit",
         "Пятёрочка|Пятерочка|5ka", "Перекрёсток|Перекресток|Perekrestok",
         "ВкусВилл|VkusVill", "Ашан|Auchan", "METRO|Метро", "Самокат|Samokat",
         "Купер|Kuper|СберМаркет", "Яндекс Еда|Yandex Eda", "Яндекс Лавка|Yandex Lavka",
-        "Додо Пицца|Dodo Pizza",
-        "Бургер Кинг|Burger King|БК",
-        "Вкусно — и точка|Вкусно и точка",
+        "Додо Пицца|Dodo Pizza|Додо", "Бургер Кинг|Burger King|БК",
         "Pizza Mia|Пицца Миа|Пица Миа|Пиццамия",
         "Суши Wok|Суши Вок|Sushi Wok",
-        "Суши Мастер|Sushi Master",
-        "Тануки|Tanuki|TanukiFamily",
-        "Якитория|Yakitoriya",
+        "Суши Мастер|Sushi Master", "Тануки|Tanuki|TanukiFamily", "Якитория|Yakitoriya",
+        "Ёбидоёби|Ебидоеби|Yobidoyobi|Еби до еби|Ебедоеби",
     )),
     ("electronics", "📱 Электроника и техника", (
         "М.Видео|MVideo|МВидео", "Эльдорадо|Eldorado", "DNS|ДНС", "Ситилинк|Citilink",
     )),
-    ("fashion", "👕 Одежда и обувь", (
-        "Lamoda|Ламода", "Gloria Jeans|Глория Джинс|GJ", "O'STIN|OSTIN|Остин",
-        "Kari|Кари", "Zarina|Зарина", "Befree|Бифри",
-    )),
-    ("beauty", "💄 Красота и уход", (
-        "Золотое Яблоко|Gold Apple|Goldapple", "ЛЭТУАЛЬ|Л'Этуаль|Летуаль|Letual",
-        "РИВ ГОШ|Ривгош|Rive Gauche", "Подружка|Podrygka|Podruzhka",
-    )),
-    ("kids", "🧸 Детские товары", (
-        "Детский мир|Detmir|Детмир", "Мир Кубиков|Mir Kubikov",
-    )),
-    ("home", "🏡 Дом, ремонт, мебель", (
-        "ВсеИнструменты.ру|ВсеИнструменты|Все инструменты|Vseinstrumenti",
-        "Лемана ПРО|Лемана Про|Lemanapro|Леруа Мерлен", "Петрович|Petrovich",
-        "Hoff|Хофф", "Диван.ру|Divan.ru|Диван ру",
-    )),
+    ("kids", "🧸 Детские товары", ("Детский мир|Detmir|Детмир",)),
     ("sport", "⚽ Спорт и отдых", ("Спортмастер|Sportmaster",)),
     ("mobility", "🛴 Такси, каршеринг и самокаты", (
         "Яндекс Go|Яндекс Такси|Yandex Go|Yandex Taxi",
-        "Максим|Такси Максим|Maxim",
-        "Ситимобил|Citymobil",
-        "Яндекс Драйв|Yandex Drive",
-        "Делимобиль|Delimobil",
-        "Ситидрайв|Citydrive",
-        "BelkaCar|БелкаКар|Белка Кар",
-        "Whoosh|Вуш|ВУШ",
-        "МТС Юрент|Юрент|Urent|MTS Urent|МТС Urent",
+        "Делимобиль|Delimobil|Делемобиль",
         "Яндекс Go Самокаты|Яндекс Самокаты|Самокаты Яндекс Go|Самокаты в Яндекс Go|Yandex Go Scooters|Yandex Scooters",
-    )),
-    ("books", "📚 Книги и образование", (
-        "Читай-город|Chitai Gorod|Читай город", "ЛитРес|Литрес|LitRes",
-        "МИФ.Курсы|МИФ Курсы|Mif Courses",
-    )),
-    ("travel", "✈️ Путешествия и билеты", (
-        "Островок|Ostrovok", "Туту|Tutu|Туту.ру", "OneTwoTrip|Вантутрип",
-        "Яндекс Путешествия|Yandex Travel", "Aviasales|Авиасейлс|Авиа сейлс", "Яндекс Афиша|Yandex Afisha",
     )),
     ("cinema", "🎬 Кинотеатры", (
         "КАРО|Karo|Каро Фильм", "Киномакс|Kinomax",
         "Синема Парк и Формула Кино|Синема Парк|Формула Кино|Кинотеатр.Ру",
     )),
-    ("digital", "💻 Онлайн-сервисы", (
-        "Яндекс Плюс|Yandex Plus|Яндекс подписка|Подписка Яндекс|Яндекс Плюс подписка", "Кинопоиск|Kinopoisk", "Иви|Ivi",
-        "VK Музыка|ВК Музыка|VK Music|ВКонтакте Музыка",
-        "Яндекс Музыка|Yandex Music|Яндекс.Музыка",
-    )),
+    ("digital", "💻 Онлайн-сервисы", ("VK Музыка|ВК Музыка|VK Music|ВКонтакте Музыка",)),
 )
 
 CATEGORY_LABELS = OrderedDict((key, label) for key, label, _ in CATEGORY_DEFINITIONS)

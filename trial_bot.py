@@ -441,7 +441,7 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
         if len(parts) != 3:
             return
         _, scope, suffix = parts
-        if scope in {"other", "gifts", "auto"}:
+        if scope in {"other", "gifts", "auto", "fashion", "beauty", "home", "books", "travel"}:
             await render_catalog(call.message, "Этот раздел убран. Выбери магазин из нового каталога.", back_keyboard())
             return
         if scope not in {"all", "active", *CATEGORY_LABELS} or not suffix.isascii() or not suffix.isdigit() or len(suffix) > 5:
