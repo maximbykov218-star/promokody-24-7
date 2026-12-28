@@ -7,6 +7,7 @@ import time
 from contextlib import contextmanager, asynccontextmanager
 from urllib.parse import urlparse
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
+from promo_db import PG_CONNECT_TIMEOUT, PG_SESSION_OPTIONS
 
 LOGGER = logging.getLogger(__name__)
 
@@ -31,7 +32,8 @@ class SubscriptionDB:
         if self.url:
             import psycopg
             from psycopg.rows import dict_row
-            with psycopg.connect(self.url, row_factory=dict_row, connect_timeout=10) as conn:
+            with psycopg.connect(self.url, row_factory=dict_row, connect_timeout=PG_CONNECT_TIMEOUT,
+                                 options=PG_SESSION_OPTIONS) as conn:
                 yield conn
         else:
             conn = sqlite3.connect(self.path, timeout=10)
@@ -106,7 +108,8 @@ class SubscriptionDB:
             yield await asyncio.to_thread(self.is_subscribed, chat_id, shop_key, consented_at)
             return
         import psycopg
-        async with await psycopg.AsyncConnection.connect(self.url, connect_timeout=10) as conn:
+        async with await psycopg.AsyncConnection.connect(self.url, connect_timeout=PG_CONNECT_TIMEOUT,
+                                                              options=PG_SESSION_OPTIONS) as conn:
             async with conn.transaction():
                 cur = await conn.execute("""SELECT 1 FROM shop_subscriptions
                     WHERE chat_id=%s AND shop_key=%s AND consented_at=%s FOR UPDATE""",
@@ -172,7 +175,7 @@ class NotificationService:
             return await asyncio.to_thread(self.store.unsubscribe, chat_id, shop_key)
 
     async def enqueue(self, promo_id, shop, code, published_at):
-        if not self.allowed_shop(shop):
+        if not self.allowed_shop(shop) or not self.promo_db.publicly_visible(shop, code):
             return 0
         async with self.lock:
             # Even an old alias or case-spelling of a previously published code is not new.

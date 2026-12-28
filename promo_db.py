@@ -4,25 +4,70 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, date, timezone
 from zoneinfo import ZoneInfo
+from shop_catalog import resolve_shop
 
 ACTIVE = "active = 1 AND (expires IS NULL OR expires >= ?)"
+
+# Bound database work even if a reachable PostgreSQL server has blocked SQL.
+# Fixed libpq session options do not modify any database or role configuration.
+PG_CONNECT_TIMEOUT = 8
+PG_SESSION_OPTIONS = "-c statement_timeout=10000 -c lock_timeout=5000"
+
+# Reviewed known narrow offers from promo-queue-20261228.csv. The list is an
+# exact canonical shop/code denylist, not a keyword/description heuristic.
+# Generic order, first-order, regional, and broad category discounts remain.
+# No persisted rows are changed; GENERAL_PROMOS_ONLY=0 restores visibility.
+_NARROW_CODES = {
+    "Ozon": ("HAPPYYEAR27",),  # publisher-specific assortment
+    "Лента": ("ТОКСИС",),  # specified own brands
+    "Спортмастер": ("MOUNTAIN",),  # selected mountain hiking footwear
+    "Wildberries": ("PETVIP5", "FREEDOMSHAKE", "CLS0GEA4"),  # brands/seller/items
+    "Ситилинк": ("СВЯЗЬ", "КИТ30", "ЗИМА", "ГОРЕНЬЕ", "СЮРПРИЗ", "ЧУДО",
+                 "ЭНЕРГОН", "ЗАЩИТА", "МЕФЕРИ", "ЗВУК", "ОФИС", "ПЛЮС",
+                 "АДАТА", "БИЗНЕС2027", "ГАДЖЕТ", "БОНУС", "ВМЕСТЕ"),
+    "Pizza Mia": ("PEPPERONI1",),  # one specific pizza
+    "Мир Кубиков": ("2MKPROMO", "3MKPROMO", "4MKPROMO", "5MKPROMO", "6MKPROMO"),
+    "Яндекс Плюс": ("NEWOPTION",),  # extra option as a gift, not a subscription discount
+    "МИФ.Курсы": ("GIRLYANDA",),  # restricted course selection
+    "Читай-город": ("ЭЛЕГАНТНАЯ",),  # particular book series
+    "Яндекс Афиша": ("AFISHAPERFWOMAN",),  # one specific show
+    "Подружка": ("СЕЙЛ40",),  # narrow promotion selection
+    "Диван.ру": ("ПРАЗДНИК",),  # marked items only
+    "Додо Пицца": ("HTGT",),  # one named pizza
+    "ВсеИнструменты.ру": ("DEL02027", "FELIXS20", "SNW10GNT", "SANY10TA",
+                          "KND10HTL", "IDDIS010", "NYGFTOTM"),  # restricted selections
+    "Суши Wok": ("SW3059",),
+    "Тануки": ("ФЛАГМАНМАКС", "ХОТМАКС"),
+    "Яндекс Путешествия": ("SUPERKHOST",),  # marked properties only
+}
+NARROW_PROMO_KEYS = frozenset((shop, code.casefold())
+                             for shop, codes in _NARROW_CODES.items() for code in codes)
+
+
+def known_narrow_promo(shop, code):
+    return (resolve_shop(shop) or shop, code.casefold()) in NARROW_PROMO_KEYS
 
 def today():
     return datetime.now(ZoneInfo("Europe/Moscow")).date().isoformat()
 
 class PromoDB:
-    def __init__(self, database_url="", db_path="trial-promos.db"):
+    def __init__(self, database_url="", db_path="trial-promos.db", general_only=True):
+        self.general_only = general_only
         self.url = database_url.strip()
         self.path = db_path
         if self.url and not self.url.startswith(("postgresql://", "postgres://")):
             raise ValueError("DATABASE_URL must be a PostgreSQL connection string")
+
+    def publicly_visible(self, shop, code):
+        return not self.general_only or not known_narrow_promo(shop, code)
 
     @contextmanager
     def connect(self):
         if self.url:
             import psycopg
             from psycopg.rows import dict_row
-            with psycopg.connect(self.url, row_factory=dict_row, connect_timeout=10) as conn:
+            with psycopg.connect(self.url, row_factory=dict_row, connect_timeout=PG_CONNECT_TIMEOUT,
+                                 options=PG_SESSION_OPTIONS) as conn:
                 yield conn
         else:
             conn = sqlite3.connect(self.path, timeout=10)
@@ -95,14 +140,17 @@ class PromoDB:
         if shop:
             clauses.append("shop = ?")
             args.append(shop)
-        if query:
-            # Search Unicode case-insensitively in both SQLite and PostgreSQL.
-            # The small trial catalog is filtered in Python for SQLite parity.
+        if query or self.general_only:
+            # The small trial catalog is filtered in Python for Unicode parity between
+            # SQLite and PostgreSQL, including canonical shop aliases. Hide before LIMIT.
             with self.connect() as conn:
                 rows = self.execute(conn, "SELECT * FROM trial_promos WHERE " + " AND ".join(clauses) +
                     " ORDER BY id DESC", args).fetchall()
-            q = query.casefold()
-            return [r for r in rows if any(q in r[k].casefold() for k in ("description","shop","discount","code"))][:limit]
+            rows = [r for r in rows if self.publicly_visible(r["shop"], r["code"])]
+            if query:
+                q = query.casefold()
+                rows = [r for r in rows if any(q in r[k].casefold() for k in ("description","shop","discount","code"))]
+            return rows[:limit]
         with self.connect() as conn:
             return self.execute(conn, "SELECT * FROM trial_promos WHERE " + " AND ".join(clauses) +
                 " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
@@ -125,8 +173,9 @@ class PromoDB:
 
     def get_active_by_id(self, promo_id):
         with self.connect() as conn:
-            return self.execute(conn, "SELECT * FROM trial_promos WHERE id=? AND "+ACTIVE,
-                                (promo_id,today())).fetchone()
+            row = self.execute(conn, "SELECT * FROM trial_promos WHERE id=? AND "+ACTIVE,
+                               (promo_id,today())).fetchone()
+            return row if row and self.publicly_visible(row["shop"], row["code"]) else None
 
     def previous_shops_for_code(self, promo_id, code):
         # Read publication history for alias/case duplicates, even inactive records.
@@ -136,8 +185,8 @@ class PromoDB:
 
     def shop_names(self):
         with self.connect() as conn:
-            rows = self.execute(conn, "SELECT DISTINCT shop FROM trial_promos WHERE " + ACTIVE + " ORDER BY shop", (today(),)).fetchall()
-            return [r["shop"] for r in rows]
+            rows = self.execute(conn, "SELECT DISTINCT shop, code FROM trial_promos WHERE " + ACTIVE + " ORDER BY shop", (today(),)).fetchall()
+            return list(dict.fromkeys(r["shop"] for r in rows if self.publicly_visible(r["shop"], r["code"])))
 
     def count(self, shops=None):
         clauses = [ACTIVE]
@@ -149,6 +198,9 @@ class PromoDB:
             clauses.append("shop IN (" + ",".join("?" for _ in shops) + ")")
             args.extend(shops)
         with self.connect() as conn:
+            if self.general_only:
+                rows = self.execute(conn, "SELECT shop,code FROM trial_promos WHERE " + " AND ".join(clauses), args).fetchall()
+                return sum(self.publicly_visible(r["shop"], r["code"]) for r in rows)
             return self.execute(conn, "SELECT COUNT(*) AS n FROM trial_promos WHERE " + " AND ".join(clauses), args).fetchone()["n"]
 
     def deactivate(self, shop, code):

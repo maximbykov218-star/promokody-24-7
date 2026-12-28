@@ -17,7 +17,8 @@ from urllib.parse import urlparse
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command, CommandStart
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest, TelegramNetworkError,
+                                 TelegramRetryAfter, TelegramUnauthorizedError, TelegramForbiddenError)
 from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, CopyTextButton, BotCommand, FSInputFile, BufferedInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
@@ -30,6 +31,92 @@ from shop_visuals import icon, header_image
 from audience import Audience
 
 WELCOME_IMAGE = Path(__file__).resolve().with_name("welcome.jpg")
+DIAGNOSTICS = logging.getLogger("promo.diagnostics")
+
+
+def error_category(exc):
+    """Fixed vocabulary: never emit exception text, URLs, request data or identifiers."""
+    # SQLSTATE is a standard code, not server-provided error prose.
+    sqlstate = getattr(exc, "sqlstate", None)
+    if sqlstate == "55P03":
+        return "database_lock_timeout"
+    if sqlstate == "57014":
+        return "database_statement_timeout"
+    if isinstance(sqlstate, str) and sqlstate.startswith("08"):
+        return "database_connection"
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return "timeout"
+    if isinstance(exc, TelegramUnauthorizedError):
+        return "telegram_unauthorized"
+    if isinstance(exc, TelegramForbiddenError):
+        return "telegram_forbidden"
+    if isinstance(exc, TelegramRetryAfter):
+        return "telegram_rate_limit"
+    if isinstance(exc, TelegramNetworkError):
+        return "telegram_network"
+    if isinstance(exc, TelegramAPIError):
+        return "telegram_api"
+    return "other"
+
+
+def webhook_error_category(message):
+    """Convert arbitrary Telegram server prose to a small non-sensitive category."""
+    if not message:
+        return "none"
+    value = str(message).casefold()
+    if "401" in value or "unauthorized" in value:
+        return "http_401"
+    if "403" in value or "forbidden" in value:
+        return "http_403"
+    if "404" in value or "not found" in value:
+        return "http_404"
+    if "429" in value or "too many requests" in value:
+        return "http_429"
+    if any(item in value for item in ("500", "502", "503", "504", "bad gateway", "service unavailable")):
+        return "http_5xx"
+    if "timeout" in value or "timed out" in value:
+        return "timeout"
+    if "ssl" in value or "certificate" in value or "tls" in value:
+        return "tls"
+    if "connection" in value or "resolve" in value:
+        return "connection"
+    return "other"
+
+
+async def report_webhook_info(bot, expected_url, expected_updates):
+    """Read-only startup check; an unavailable diagnostic never stops the app."""
+    try:
+        info = await asyncio.wait_for(bot.get_webhook_info(request_timeout=5), timeout=6)
+        state = "expected" if info.url == expected_url else ("missing" if not info.url else "other")
+        updates = set(info.allowed_updates or [])
+        DIAGNOSTICS.info("webhook_info endpoint=%s pending=%d allowed_updates_match=%s last_error=%s",
+                         state, info.pending_update_count, updates == set(expected_updates),
+                         webhook_error_category(info.last_error_message))
+    except Exception as exc:
+        DIAGNOSTICS.warning("webhook_info_unavailable category=%s", error_category(exc))
+
+
+@web.middleware
+async def log_webhook(request, handler):
+    # No user IDs, update contents, headers, query strings, source addresses or raw errors.
+    if request.path != "/telegram":
+        return await handler(request)
+    started = monotonic()
+    DIAGNOSTICS.info("webhook_request_received")
+    try:
+        response = await handler(request)
+    except web.HTTPException as exc:
+        DIAGNOSTICS.info("webhook_request_finished status=%d duration_ms=%d", exc.status,
+                         int((monotonic() - started) * 1000))
+        raise
+    except Exception as exc:
+        DIAGNOSTICS.warning("webhook_request_failed category=%s duration_ms=%d", error_category(exc),
+                            int((monotonic() - started) * 1000))
+        # Preserve a retryable failure for Telegram. No early ACK or queue dropping.
+        return web.Response(status=500, text="Webhook processing failed")
+    DIAGNOSTICS.info("webhook_request_finished status=%d duration_ms=%d", response.status,
+                     int((monotonic() - started) * 1000))
+    return response
 
 def rubles(value):
     return f"{value:,.2f}".replace(",", " ").replace(".", ",") + " ₽"
@@ -658,15 +745,16 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
 def make_app(bot, dp, db, secret, public_url=None, discovery=None, notifications=None, audience=None):
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,256}", secret):
         raise ValueError("WEBHOOK_SECRET must be 20–256 letters, digits, hyphens or underscores")
-    app = web.Application(client_max_size=1024**2)
+    app = web.Application(client_max_size=1024**2, middlewares=[log_webhook])
 
     async def health(_request):
         return web.json_response({"status": "ok"})
 
     worker = None
     notification_worker = None
+    diagnostic_worker = None
     async def startup(bot: Bot):
-        nonlocal worker, notification_worker
+        nonlocal worker, notification_worker, diagnostic_worker
         await asyncio.to_thread(db.init)
         await asyncio.to_thread(db.init_discovery)
         if audience:
@@ -678,9 +766,10 @@ def make_app(bot, dp, db, secret, public_url=None, discovery=None, notifications
             await asyncio.to_thread(notifications.store.init)
         # Registration is explicit at actual service launch, not during local tests.
         if public_url:
-            await bot.set_webhook(public_url.rstrip("/") + "/telegram",
-                                  secret_token=secret,
-                                  allowed_updates=dp.resolve_used_update_types())
+            expected = public_url.rstrip("/") + "/telegram"
+            allowed = dp.resolve_used_update_types()
+            await bot.set_webhook(expected, secret_token=secret, allowed_updates=allowed)
+            DIAGNOSTICS.info("webhook_registration_complete")
             profile = await bot.get_me()
             if profile.username:
                 print(f"Telegram bot ready: https://t.me/{profile.username}", flush=True)
@@ -694,13 +783,16 @@ def make_app(bot, dp, db, secret, public_url=None, discovery=None, notifications
                 ])
             except Exception:
                 logging.warning("Не удалось обновить список команд Telegram.")
+            # Diagnostics must not delay listener readiness during a cold start.
+            # This task only reads Telegram state; it never handles or ACKs updates.
+            diagnostic_worker = asyncio.create_task(report_webhook_info(bot, expected, allowed))
         if discovery and discovery.configured:
             worker = asyncio.create_task(discovery.run())
         if notifications:
             notification_worker = asyncio.create_task(notifications.run(bot))
 
     async def stop_worker():
-        for task in (worker, notification_worker):
+        for task in (diagnostic_worker, worker, notification_worker):
             if task:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -718,6 +810,10 @@ def make_app(bot, dp, db, secret, public_url=None, discovery=None, notifications
 def main():
     load_dotenv()
     logging.basicConfig(level=logging.WARNING)
+    DIAGNOSTICS.setLevel(logging.INFO)
+    # aiogram's event logger may include raw update IDs and exception messages.
+    # The webhook middleware above logs only finite categories and status codes.
+    logging.getLogger("aiogram.event").disabled = True
     token = os.environ.get("BOT_TOKEN", "").strip()
     admins = {int(x.strip()) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
     raw_secret = os.environ.get("WEBHOOK_SECRET", "").strip()
@@ -733,7 +829,8 @@ def main():
         raise RuntimeError("Set BOT_TOKEN, ADMIN_IDS and HTTPS PUBLIC_URL (or RENDER_EXTERNAL_URL).")
     if not url and not disposable:
         raise RuntimeError("Set DATABASE_URL for durable data, or explicitly set DISPOSABLE_DEMO=1.")
-    db = PromoDB(url, os.environ.get("DB_PATH", "trial-promos.db"))
+    db = PromoDB(url, os.environ.get("DB_PATH", "trial-promos.db"),
+                 general_only=os.getenv("GENERAL_PROMOS_ONLY", "1") != "0")
     bot = Bot(token)
     discovery = Discovery(db, os.getenv("ADMITAD_FEED_URL", ""))
     # Disabled by default. Never use DATABASE_URL or local SQLite as a fallback.
