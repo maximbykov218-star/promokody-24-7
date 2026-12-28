@@ -278,15 +278,20 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.post("/search test", uid=43)).status,200)
         self.assertIn("TEST", self.session.sent[-1].text)
 
-    async def test_growing_catalog_and_pagination(self):
+    async def test_full_catalog_and_legacy_page_buttons(self):
         for i in range(20):
             self.db.add(f"Магазин {i:02}","TEST","1%","Fixture","",None)
         await self.post("/shops",uid=77)
         self.assertIn("catalog:all:0", self.buttons())
         self.assertEqual((await self.callback("catalog:all:0",uid=77)).status,200)
-        self.assertIn("catalog:all:1", self.buttons())
+        expected = {f"shopid:{shop_key(name)}" for name in ShopCatalog([]).names("all")}
+        self.assertEqual(len(expected), 33)
+        self.assertEqual({key for key in self.buttons() if key.startswith("shopid:")}, expected)
+        self.assertNotIn("catalog:all:1", self.buttons())
+        self.assertNotIn("Страница", self.session.sent[-1].text)
         self.assertEqual((await self.callback("catalog:all:1",uid=77)).status,200)
-        self.assertIn("catalog:all:0", self.buttons())
+        self.assertEqual({key for key in self.buttons() if key.startswith("shopid:")}, expected)
+        self.assertNotIn("catalog:all:0", self.buttons())
         self.assertIn("catalog:home", self.buttons())
         self.assertEqual(len(self.db.shop_names()),20)
 
@@ -301,7 +306,7 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Каталог регулярно пополняется.", self.session.sent[-1].text)
         self.assertIn("catalog:active:0", self.buttons())
         self.assertIn("catalog:market:0", self.buttons())
-        self.assertEqual(len(STATIC_SHOPS),34)
+        self.assertEqual(len(STATIC_SHOPS),33)
         self.assertEqual(len(CATEGORY_LABELS),8)
         self.assertEqual((await self.callback("catalog:market:0",uid=43)).status,200)
         self.assertIn("Маркетплейсы", self.session.sent[-1].text)
@@ -350,7 +355,7 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("ALIASCODE",self.session.sent[-1].text)
             self.assertIn("catalog:home",self.buttons())
         self.assertEqual((await self.callback("shops:1")).status,200)
-        self.assertIn("Страница 2/", self.session.sent[-1].text)
+        self.assertIn("Все магазины — 33.", self.session.sent[-1].text)
         self.assertIn("catalog:home", self.buttons())
         self.assertEqual((await self.callback(f"shopid:{shop_key('Другие')}")).status,200)
         self.assertIn("Магазин убран", self.session.sent[-1].text)
@@ -360,14 +365,14 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
     async def test_catalog_exact_allowlist_and_callback_keys(self):
         snapshot=ShopCatalog(["Bileter", "Новый магазин", "Лента"])
         names=("Ozon","Wildberries",
-               "Лента","Магнит","Пятёрочка","Перекрёсток","ВкусВилл","Ашан","METRO",
+               "Лента","Магнит","Пятёрочка","Перекрёсток","Ашан","METRO",
                "Самокат","Купер","Яндекс Еда","Яндекс Лавка","Додо Пицца",
                "Бургер Кинг","Pizza Mia","Суши Wok","Суши Мастер","Тануки","Якитория","Ёбидоёби",
                "М.Видео","Эльдорадо","DNS","Ситилинк","Детский мир","Спортмастер",
                "Яндекс Go","Делимобиль","Яндекс Go Самокаты",
                "КАРО","Киномакс","Синема Парк и Формула Кино","VK Музыка")
         self.assertEqual(list(snapshot.shops),list(names))
-        self.assertEqual(len(STATIC_SHOPS),34)
+        self.assertEqual(len(STATIC_SHOPS),33)
         self.assertEqual(len(CATEGORY_LABELS),8)
         self.assertEqual(snapshot.active_db_names(),["Лента"])
         self.assertEqual(snapshot.count_active(),1)
@@ -493,18 +498,20 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.post("/search WHOOSH",uid=125)).status,200)
         self.assertIn("Ничего не найдено",self.session.sent[-1].text)
 
-    async def test_restaurants_and_cinemas_aliases_pagination_and_promos(self):
+    async def test_restaurants_and_cinemas_aliases_full_list_and_promos(self):
         restaurants = ("Бургер Кинг","Pizza Mia","Суши Wok",
                        "Суши Мастер","Тануки","Якитория","Ёбидоёби")
         cinemas = ("КАРО","Киномакс","Синема Парк и Формула Кино")
         self.assertEqual((await self.post("/start",uid=77)).status,200)
         self.assertIn("catalog:cinema:0",self.buttons())
         self.assertEqual((await self.callback("catalog:food:0",uid=77)).status,200)
-        self.assertIn("catalog:food:1",self.buttons())
+        self.assertNotIn("catalog:food:1",self.buttons())
+        food_buttons = dict(self.buttons())
+        self.assertIn(f"shopid:{shop_key('Ёбидоёби')}", food_buttons)
         self.assertEqual((await self.callback("catalog:food:1",uid=77)).status,200)
-        self.assertIn("catalog:food:0",self.buttons())
+        self.assertEqual(dict(self.buttons()), food_buttons)
         for shop in restaurants:
-            self.assertIn(f"shopid:{shop_key(shop)}",self.buttons())
+            self.assertIn(f"shopid:{shop_key(shop)}",food_buttons)
         self.assertEqual((await self.callback("catalog:cinema:0",uid=77)).status,200)
         self.assertIn("Кинотеатры",self.session.sent[-1].text)
         for shop in cinemas:
@@ -537,20 +544,21 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
                    ("Lamoda", "REMOVED_FASHION"), ("ЛЭТУАЛЬ", "REMOVED_BEAUTY"),
                    ("ЛитРес", "REMOVED_BOOK"), ("Яндекс Путешествия", "REMOVED_TRAVEL"),
                    ("Яндекс Музыка", "REMOVED_MUSIC"), ("Мир Кубиков", "REMOVED_KIDS"),
-                   ("Вкусно — и точка", "REMOVED_MEAL"), ("Ситидрайв", "REMOVED_RIDE"))
+                   ("Вкусно — и точка", "REMOVED_MEAL"), ("Ситидрайв", "REMOVED_RIDE"),
+                   ("ВкусВилл", "REMOVED_GROCERY"), ("VkusVill", "REMOVED_GROCERY_ALIAS"))
         for shop, code in removed:
             self.db.add(shop, code, "10%", "fixture", "", None)
         self.db.add("Ozon", "GENERAL", "10%", "fixture", "", None)
         self.db.add("Ебидоеби", "GENERAL_SUSHI", "10%", "fixture", "", None)
         self.db.add("Ситилинк", "ЗИМА", "10%", "fixture", "", None)
-        self.assertEqual(len(STATIC_SHOPS), 34)
+        self.assertEqual(len(STATIC_SHOPS), 33)
         self.assertEqual(len(CATEGORY_LABELS), 8)
         for section in CATEGORY_LABELS:
             self.assertTrue(ShopCatalog([]).names(section))
         self.assertEqual((await self.post("/stats")).status, 200)
         self.assertIn("Активных промокодов: 2", self.session.sent[-1].text)
         self.assertEqual((await self.post("/start", uid=90)).status,200)
-        self.assertIn("34 магазинов",self.session.sent[-1].text)
+        self.assertIn("33 магазинов",self.session.sent[-1].text)
         self.assertIn("из них с опубликованными активными промокодами — 2",self.session.sent[-1].text)
         for section in ("fashion", "beauty", "home", "books", "travel"):
             self.assertNotIn(f"catalog:{section}:0", self.buttons())
@@ -588,7 +596,7 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         self.db.add("Ozon","PUBLIC","1%","matching fixture","",None)
         self.assertEqual(self.db.count(),4)
         self.assertEqual((await self.post("/start")).status,200)
-        self.assertIn("34 магазинов",self.session.sent[-1].text)
+        self.assertIn("33 магазинов",self.session.sent[-1].text)
         self.assertIn("из них с опубликованными активными промокодами — 1",self.session.sent[-1].text)
         self.assertNotIn("catalog:auto:0",self.buttons())
         self.assertEqual((await self.callback("catalog:active:0")).status,200)

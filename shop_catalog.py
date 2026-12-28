@@ -14,7 +14,7 @@ CATEGORY_DEFINITIONS = (
     ("food", "🛒 Продукты и доставка", (
         "Лента|Lenta|Гипер Лента", "Магнит|Magnit",
         "Пятёрочка|Пятерочка|5ka", "Перекрёсток|Перекресток|Perekrestok",
-        "ВкусВилл|VkusVill", "Ашан|Auchan", "METRO|Метро", "Самокат|Samokat",
+        "Ашан|Auchan", "METRO|Метро", "Самокат|Samokat",
         "Купер|Kuper|СберМаркет", "Яндекс Еда|Yandex Eda", "Яндекс Лавка|Yandex Lavka",
         "Додо Пицца|Dodo Pizza|Додо", "Бургер Кинг|Burger King|БК",
         "Pizza Mia|Пицца Миа|Пица Миа|Пиццамия",

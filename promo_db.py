@@ -15,7 +15,8 @@ PG_SESSION_OPTIONS = "-c statement_timeout=10000 -c lock_timeout=5000"
 
 # Reviewed known narrow offers from promo-queue-20261228.csv. The list is an
 # exact canonical shop/code denylist, not a keyword/description heuristic.
-# Generic order, first-order, regional, and broad category discounts remain.
+# Generic nationwide order, first-order, and broad category discounts remain.
+# Reviewed locality-only/uncertain nationwide offers are excluded below too.
 # No persisted rows are changed; GENERAL_PROMOS_ONLY=0 restores visibility.
 _NARROW_CODES = {
     "Ozon": ("HAPPYYEAR27",),  # publisher-specific assortment
@@ -40,8 +41,18 @@ _NARROW_CODES = {
     "Тануки": ("ФЛАГМАНМАКС", "ХОТМАКС"),
     "Яндекс Путешествия": ("SUPERKHOST",),  # marked properties only
 }
+# Geographic restriction reviewed separately: hide exact shop/code pairs even
+# when the offer itself is otherwise broad. No guessing from free-text fields.
+_REGIONAL_CODES = {
+    "Якитория": ("HOLIDAY",),
+    "Лента": ("ВЛЕНТЕ",),
+    "Додо Пицца": ("MAGIC27", "SK1799T", "H5ZD8", "X6SE3"),
+    "Яндекс Еда": ("300ROBOT",),  # delivery robot in limited zones
+    "Ситилинк": ("ВЫГОДА",),  # nationwide coverage and current code unconfirmed
+}
 NARROW_PROMO_KEYS = frozenset((shop, code.casefold())
-                             for shop, codes in _NARROW_CODES.items() for code in codes)
+                             for groups in (_NARROW_CODES, _REGIONAL_CODES)
+                             for shop, codes in groups.items() for code in codes)
 
 
 def known_narrow_promo(shop, code):

@@ -217,39 +217,31 @@ def back_keyboard():
     kb.button(text="◀️ Каталог магазинов", callback_data="catalog:home")
     return kb.as_markup()
 
-def shop_keyboard(catalog, names, page=0, scope="all", paginate=True):
+def shop_keyboard(catalog, names, scope="all"):
     kb = InlineKeyboardBuilder()
-    page = max(0, min(page, (len(names) - 1) // PAGE_SIZE))
-    for shop in names[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
+    # The curated catalog is small: show all shops in a single scrollable list.
+    for shop in names:
         active = catalog.is_active(shop)
         marker = " ✅" if active else ""
         kb.button(text=(icon(shop) + " " + shop)[:58] + marker, callback_data=f"shopid:{shop_key(shop)}",
                   **({"style": "success"} if active and scope != "active" else {}))
     kb.adjust(2)
-    nav = []
-    if paginate and page > 0:
-        nav.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"catalog:{scope}:{page-1}"))
-    if paginate and (page + 1) * PAGE_SIZE < len(names):
-        nav.append(InlineKeyboardButton(text="Далее ▶️", callback_data=f"catalog:{scope}:{page+1}"))
-    if nav:
-        kb.row(*nav)
     if scope != "search":
         kb.row(InlineKeyboardButton(text="🔎 Найти магазин", callback_data="catalog:search"))
     kb.row(InlineKeyboardButton(text="◀️ Каталог", callback_data="catalog:home"))
     return kb.as_markup()
 
 def catalog_page(catalog, scope, page):
+    # Old page callbacks remain valid and now display the full list.
     names = catalog.names(scope)
-    last = max(0, (len(names) - 1) // PAGE_SIZE)
-    page = max(0, min(page, last))
     title = {"all": "Все магазины", "active": "🎟 Есть промокоды"}.get(scope, CATEGORY_LABELS.get(scope, "Магазины"))
     if not names:
         text = f"{title}\n\nПока нет магазинов с опубликованными кодами." if scope == "active" else f"{title}\n\nПока нет магазинов в этой категории."
     else:
-        text = f"{title} — {len(names)}. Страница {page + 1}/{last + 1}."
+        text = f"{title} — {len(names)}."
         if scope != "active":
             text += "\n✅ — есть активный промокод."
-    return text, shop_keyboard(catalog, names, page, scope)
+    return text, shop_keyboard(catalog, names, scope)
 
 async def acknowledge_callback(call, *args, **kwargs):
     """Navigation must still work when a delayed callback cannot be acknowledged."""
@@ -417,9 +409,7 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
                                  reply_markup=back_keyboard())
             return
         text = f"Найдено магазинов: {len(names)}. ✅ — есть активный промокод."
-        if len(names) > PAGE_SIZE:
-            text += f" Показаны первые {PAGE_SIZE}; уточни название для остальных."
-        await message.answer(text, reply_markup=shop_keyboard(snapshot, names, scope="search", paginate=False))
+        await message.answer(text, reply_markup=shop_keyboard(snapshot, names, scope="search"))
 
     @dp.callback_query(F.data == "catalog:home")
     async def catalog_home(call: CallbackQuery):

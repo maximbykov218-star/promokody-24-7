@@ -158,7 +158,7 @@ class GeneralPromosTests(unittest.IsolatedAsyncioTestCase):
         self.general_id = self.db.add("Ozon", "GENERAL", "10%", "Whole order", "", "2099-12-31")
         self.hidden_id = self.db.add("Ozon", "happyyear27", "10%", "Hidden title", "", "2099-12-31")
         self.wb_hidden_id = self.db.add("WB", "petvip5", "5%", "Hidden label", "", "2099-12-31")
-        self.db.add("Ситилинк", "ВЫГОДА", "15%", "Broad category", "", "2099-12-31")
+        self.db.add("Ситилинк", "ПЕРВЫЙЗАКАЗ", "15%", "Broad category", "", "2099-12-31")
         self.db.add("Ситилинк", "ЗИМА", "10%", "Hidden label", "", "2099-12-31")
         self.session = FakeTelegram()
         self.bot = Bot("123456789:TEST_TOKEN_NOT_REAL", session=self.session)
@@ -209,7 +209,7 @@ class GeneralPromosTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.callback("latest")).status, 200)
         sent_text = " ".join(m.text for m in self.session.sent if isinstance(m, SendMessage))
         self.assertIn("GENERAL",sent_text)
-        self.assertIn("ВЫГОДА",sent_text)
+        self.assertIn("ПЕРВЫЙЗАКАЗ",sent_text)
         for forbidden in ("happyyear27", "petvip5", "ЗИМА", "Hidden label"):
             self.assertNotIn(forbidden,sent_text)
         self.assertEqual((await self.post("/search happyyear27")).status, 200)
@@ -223,7 +223,7 @@ class GeneralPromosTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.callback("shopid:" + shop_key("Wildberries"))).status,200)
         self.assertIn("пока нет актуальных предложений",self.session.sent[-1].text)
         self.assertEqual((await self.callback("shopid:" + shop_key("Ситилинк"))).status,200)
-        self.assertIn("ВЫГОДА",self.session.sent[-1].text)
+        self.assertIn("ПЕРВЫЙЗАКАЗ",self.session.sent[-1].text)
         self.assertNotIn("ЗИМА",self.session.sent[-1].text)
 
     async def test_hidden_publications_do_not_enqueue_or_send_old_outbox(self):
@@ -244,3 +244,61 @@ class GeneralPromosTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await service.enqueue(self.general_id,"Ozon","GENERAL",now_us()+100000),1)
         self.assertTrue(await service.process_one(self.bot))
         self.assertIn("GENERAL",self.session.sent[-1].text)
+
+    async def test_regional_code_denylist_is_exact_and_all_public_paths_are_filtered(self):
+        from aiogram.methods import SendMessage
+        from trial_bot import shop_key, make_notifications, subscription_key
+        from subscriptions import now_us
+        regional = (("Якитория", "HOLIDAY"), ("Lenta", "ВЛЕНТЕ"),
+                    ("Dodo Pizza", "MAGIC27"), ("Додо Пицца", "SK1799T"),
+                    ("Додо Пицца", "H5ZD8"), ("Додо Пицца", "X6SE3"),
+                    ("Yandex Eda", "300ROBOT"), ("Citilink", "ВЫГОДА"))
+        ids = []
+        for shop, code in regional:
+            ids.append(self.db.add(shop, code.lower(), "10%", "Region-only fixture", "", "2099-12-31"))
+        self.assertEqual(self.db.count(),2)
+        self.assertEqual(set(self.db.shop_names()), {"Ozon","Ситилинк"})
+        self.assertTrue(self.db.publicly_visible("Ozon","HOLIDAY"))  # pair-specific, not global code blacklist
+        self.assertEqual(self.db.get(query="Region-only fixture"),[])
+        for (shop, code), promo_id in zip(regional, ids):
+            self.assertFalse(self.db.publicly_visible(shop, code))
+            self.assertIsNone(self.db.get_active_by_id(promo_id))
+        for command in ("/latest", "/search Region-only"):
+            self.session.sent.clear()
+            self.assertEqual((await self.post(command, uid=90)).status,200)
+            out = " ".join(m.text for m in self.session.sent if isinstance(m,SendMessage))
+            self.assertNotIn("Region-only",out)
+            for _shop,code in regional:
+                self.assertNotIn(code.lower(),out.casefold())
+        self.assertEqual((await self.post("/stats",uid=42)).status,200)
+        self.assertIn("Активных промокодов: 2",self.session.sent[-1].text)
+        self.session.sent.clear()
+        self.assertEqual((await self.callback("latest")).status,200)
+        out = " ".join(m.text for m in self.session.sent if isinstance(m,SendMessage))
+        self.assertIn("GENERAL",out)
+        self.assertIn("ПЕРВЫЙЗАКАЗ",out)
+        self.assertNotIn("Region-only",out)
+        self.assertEqual((await self.callback("catalog:active:0")).status,200)
+        buttons=[b.text for row in self.session.sent[-1].reply_markup.inline_keyboard for b in row]
+        for hidden in ("Якитория","Лента","Додо Пицца","Яндекс Еда"):
+            self.assertFalse(any(hidden in b for b in buttons))
+            self.assertEqual((await self.callback("shopid:"+shop_key(hidden))).status,200)
+            self.assertIn("пока нет актуальных предложений",self.session.sent[-1].text)
+        # The existing active shop remains in catalog, but its local offer is absent.
+        self.assertEqual((await self.post("/search Ситилинк",uid=91)).status,200)
+        self.assertIn("ПЕРВЫЙЗАКАЗ",self.session.sent[-1].text)
+        self.assertNotIn("выгода",self.session.sent[-1].text.casefold())
+        raw=PromoDB(db_path=self.path,general_only=False)
+        self.assertEqual(raw.count(),13)  # 5 initial rows + the eight newly hidden rows
+        for promo_id in ids:
+            self.assertEqual(raw.get_active_by_id(promo_id)["active"],1)
+        store=SubscriptionDB(test_sqlite_path=str(Path(self.temp.name)/"region-subs.db"))
+        store.init()
+        service=make_notifications(store,self.db)
+        key=subscription_key("Якитория")
+        store.subscribe(77,key,"Якитория")
+        self.assertEqual(await service.enqueue(ids[0],"Якитория","HOLIDAY",now_us()+100000),0)
+        self.assertEqual(store.enqueue(ids[0],key,"HOLIDAY",now_us()+100000),1)
+        before=len(self.session.sent)
+        self.assertTrue(await service.process_one(self.bot))
+        self.assertEqual(len(self.session.sent),before)
