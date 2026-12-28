@@ -8,6 +8,7 @@ import re
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from zipfile import BadZipFile
 from collections import OrderedDict, deque
 from time import monotonic
 from html import escape
@@ -17,7 +18,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command, CommandStart
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, CopyTextButton, BotCommand, FSInputFile
+from aiogram.types import Message, CallbackQuery, InlineKeyboardButton, CopyTextButton, BotCommand, FSInputFile, BufferedInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from dotenv import load_dotenv
@@ -25,6 +26,7 @@ from promo_db import PromoDB, today
 from discovery import Discovery
 from shop_catalog import ShopCatalog, CATEGORY_LABELS, normalize, allowed_shop, resolve_shop
 from subscriptions import NotificationService, production_store, now_us
+from shop_visuals import icon, header_image
 
 WELCOME_IMAGE = Path(__file__).resolve().with_name("welcome.jpg")
 
@@ -107,7 +109,7 @@ PAGE_SIZE = 12
 
 def catalog_home_keyboard(catalog):
     kb = InlineKeyboardBuilder()
-    kb.row(InlineKeyboardButton(text="✅ Есть промокоды", callback_data="catalog:active:0"))
+    kb.row(InlineKeyboardButton(text="🎟 Есть промокоды", callback_data="catalog:active:0"))
     kb.row(InlineKeyboardButton(text="🔎 Найти магазин", callback_data="catalog:search"),
            InlineKeyboardButton(text="📋 Все магазины", callback_data="catalog:all:0"))
     for scope, label in CATEGORY_LABELS.items():
@@ -120,7 +122,7 @@ def catalog_home_keyboard(catalog):
 def catalog_title(catalog):
     return (f"Выбери магазин или категорию. В каталоге {len(catalog.shops)} магазинов и сервисов, "
             f"из них с опубликованными активными промокодами — {catalog.count_active()}.\n"
-            "✅ — в каталоге есть активный промокод. Если отметки нет, пока нет опубликованных активных кодов.")
+            "• — есть активный промокод. Если отметки нет, пока нет опубликованных активных кодов.")
 
 def back_keyboard():
     kb = InlineKeyboardBuilder()
@@ -131,8 +133,10 @@ def shop_keyboard(catalog, names, page=0, scope="all", paginate=True):
     kb = InlineKeyboardBuilder()
     page = max(0, min(page, (len(names) - 1) // PAGE_SIZE))
     for shop in names[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
-        marker = "✅ " if catalog.is_active(shop) else ""
-        kb.button(text=(marker + shop)[:60], callback_data=f"shopid:{shop_key(shop)}")
+        active = catalog.is_active(shop) and scope != "active"
+        marker = " •" if active else ""
+        kb.button(text=(icon(shop) + " " + shop)[:58] + marker, callback_data=f"shopid:{shop_key(shop)}",
+                  **({"style": "success"} if active else {}))
     kb.adjust(2)
     nav = []
     if paginate and page > 0:
@@ -150,12 +154,13 @@ def catalog_page(catalog, scope, page):
     names = catalog.names(scope)
     last = max(0, (len(names) - 1) // PAGE_SIZE)
     page = max(0, min(page, last))
-    title = {"all": "Все магазины", "active": "✅ Есть промокоды"}.get(scope, CATEGORY_LABELS.get(scope, "Магазины"))
+    title = {"all": "Все магазины", "active": "🎟 Есть промокоды"}.get(scope, CATEGORY_LABELS.get(scope, "Магазины"))
     if not names:
         text = f"{title}\n\nПока нет магазинов с опубликованными кодами." if scope == "active" else f"{title}\n\nПока нет магазинов в этой категории."
     else:
         text = f"{title} — {len(names)}. Страница {page + 1}/{last + 1}."
-        text += "\n✅ — есть опубликованный активный промокод."
+        if scope != "active":
+            text += "\n• — есть активный промокод."
     return text, shop_keyboard(catalog, names, page, scope)
 
 async def acknowledge_callback(call, *args, **kwargs):
@@ -262,6 +267,15 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
         for db_name in snapshot.records(canonical):
             rows.extend(await asyncio.to_thread(db.get, shop=db_name))
         rows.sort(key=lambda row: row["id"], reverse=True)
+        if rows:
+            # One graphic per opened shop, not one image for every promo.
+            # Text cards remain searchable, copyable and usable if artwork fails.
+            try:
+                artwork = await asyncio.to_thread(header_image, canonical)
+                if artwork:
+                    await message.answer_photo(BufferedInputFile(artwork, filename="shop.jpg"))
+            except (OSError, KeyError, ValueError, BadZipFile, TelegramAPIError):
+                logging.getLogger(__name__).warning("Shop artwork unavailable; showing text cards")
         await show(message, rows[:10],
                    f"Для магазина {canonical} пока нет актуальных предложений.", back=True)
 
@@ -304,7 +318,7 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
             await message.answer("Магазин не найден. Попробуй другое написание: /shops Озон или /shops Ozon.",
                                  reply_markup=back_keyboard())
             return
-        text = f"Найдено магазинов: {len(names)}. ✅ — есть опубликованный активный промокод."
+        text = f"Найдено магазинов: {len(names)}. • — есть активный промокод."
         if len(names) > PAGE_SIZE:
             text += f" Показаны первые {PAGE_SIZE}; уточни название для остальных."
         await message.answer(text, reply_markup=shop_keyboard(snapshot, names, scope="search", paginate=False))

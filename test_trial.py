@@ -9,11 +9,12 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.client.session.base import BaseSession
 from aiogram.methods import SendMessage, SendPhoto, AnswerCallbackQuery, EditMessageReplyMarkup, EditMessageText
-from aiogram.types import Message, FSInputFile
+from aiogram.types import Message, FSInputFile, BufferedInputFile
 from aiohttp.test_utils import TestClient, TestServer
 from promo_db import PromoDB
 from trial_bot import make_dispatcher, make_app, shop_key
 from shop_catalog import ShopCatalog, STATIC_SHOPS, CATEGORY_LABELS
+from shop_visuals import icon, header_image, SHOP_ICONS
 
 SECRET = "offline-test-secret_1234567890"
 
@@ -31,7 +32,7 @@ class FakeTelegram(BaseSession):
         if isinstance(method, SendPhoto):
             if self.reject_photo:
                 raise TelegramBadRequest(method=method, message="test photo failure")
-            if not isinstance(method.photo, FSInputFile):
+            if not isinstance(method.photo, (FSInputFile, BufferedInputFile)):
                 raise AssertionError("Expected a local welcome image")
             self.photo_bytes.append(b"".join([chunk async for chunk in method.photo.read(bot)]))
             return Message.model_validate({"message_id": 1001, "date": 1700000000,
@@ -99,6 +100,24 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Pizza Mia", self.session.sent[-1].text)
         self.assertEqual((await self.callback("latest", uid=43)).status, 200)
         self.assertIsInstance(self.session.sent[-1], SendMessage)
+
+    async def test_free_shop_artwork_and_accessible_buttons(self):
+        self.assertEqual(set(SHOP_ICONS), {s.name for s in STATIC_SHOPS})
+        for shop in STATIC_SHOPS:
+            self.assertTrue(header_image(shop.name).startswith(b"\xff\xd8"))
+        self.db.add("Pizza Mia", "TESTPIZZA", "10%", "Fixture", "", None)
+        self.assertEqual((await self.callback("catalog:active:0")).status, 200)
+        self.assertEqual(self.buttons()[f"shopid:{shop_key('Pizza Mia')}"], "🍕 Pizza Mia")
+        self.assertEqual((await self.callback("shopid:" + shop_key("Pizza Mia"))).status, 200)
+        self.assertIsInstance(self.session.sent[-2], SendPhoto)
+        self.assertIsInstance(self.session.sent[-1], SendMessage)
+        self.assertIn("TESTPIZZA", self.session.sent[-1].text)
+        self.assertEqual(self.session.sent[-1].reply_markup.inline_keyboard[0][0].copy_text.text, "TESTPIZZA")
+        self.session.reject_photo = True
+        self.assertEqual((await self.callback("shopid:" + shop_key("Pizza Mia"))).status, 200)
+        self.assertIn("TESTPIZZA", self.session.sent[-1].text)
+        self.assertEqual((await self.callback("catalog:food:1")).status, 200)
+        self.assertEqual(self.buttons()[f"shopid:{shop_key('Pizza Mia')}"], "🍕 Pizza Mia •")
 
     async def test_health_and_auth(self):
         self.assertEqual((await self.client.get("/healthz")).status, 200)
@@ -259,8 +278,8 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.callback("catalog:market:0",uid=43)).status,200)
         self.assertIn("Маркетплейсы", self.session.sent[-1].text)
         buttons=self.buttons()
-        self.assertTrue(buttons[f"shopid:{shop_key('Ozon')}"].startswith("✅ "))
-        self.assertFalse(buttons[f"shopid:{shop_key('Wildberries')}"].startswith("✅ "))
+        self.assertEqual(buttons[f"shopid:{shop_key('Ozon')}"], "📦 Ozon •")
+        self.assertEqual(buttons[f"shopid:{shop_key('Wildberries')}"], "🛍 Wildberries")
         self.assertNotIn(f"shopid:{shop_key('Лента')}", buttons)
         self.assertEqual((await self.callback("catalog:active:0",uid=43)).status,200)
         buttons=self.buttons()
