@@ -119,6 +119,26 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.callback("catalog:food:1")).status, 200)
         self.assertEqual(self.buttons()[f"shopid:{shop_key('Pizza Mia')}"], "🍕 Pizza Mia ✅")
 
+    async def test_vk_music_in_digital_catalog(self):
+        self.assertIn("VK Музыка", ShopCatalog([]).names("digital"))
+        self.assertEqual((await self.callback("catalog:digital:0", uid=76)).status, 200)
+        self.assertEqual(self.buttons()[f"shopid:{shop_key('VK Музыка')}"], "🎧 VK Музыка")
+        for alias in ("ВК Музыка", "VK Music"):
+            self.assertEqual((await self.post("/shops " + alias, uid=76)).status, 200)
+            self.assertIn(f"shopid:{shop_key('VK Музыка')}", self.buttons())
+        self.assertEqual((await self.callback(f"shopid:{shop_key('VK Музыка')}", uid=76)).status, 200)
+        self.assertIn("пока нет актуальных предложений", self.session.sent[-1].text)
+
+    async def test_yandex_music_is_separate_from_plus(self):
+        snapshot = ShopCatalog(["Яндекс Плюс"])
+        self.assertIn("Яндекс Музыка", snapshot.names("digital"))
+        self.assertTrue(snapshot.is_active("Яндекс Плюс"))
+        self.assertFalse(snapshot.is_active("Яндекс Музыка"))
+        self.assertEqual(snapshot.resolve("Яндекс подписка"), "Яндекс Плюс")
+        self.assertIn("Яндекс Плюс", snapshot.find("подписка"))
+        self.assertEqual((await self.post("/shops Yandex Music", uid=76)).status, 200)
+        self.assertEqual(self.buttons()[f"shopid:{shop_key('Яндекс Музыка')}"], "🎵 Яндекс Музыка")
+
     async def test_health_and_auth(self):
         self.assertEqual((await self.client.get("/healthz")).status, 200)
         self.assertEqual((await self.post("/start", secret="incorrect")).status, 401)
@@ -273,7 +293,7 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Каталог регулярно пополняется.", self.session.sent[-1].text)
         self.assertIn("catalog:active:0", self.buttons())
         self.assertIn("catalog:market:0", self.buttons())
-        self.assertEqual(len(STATIC_SHOPS),68)
+        self.assertEqual(len(STATIC_SHOPS),70)
         self.assertGreaterEqual(len(CATEGORY_LABELS),10)
         self.assertEqual((await self.callback("catalog:market:0",uid=43)).status,200)
         self.assertIn("Маркетплейсы", self.session.sent[-1].text)
@@ -342,9 +362,9 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
                "Яндекс Go","Максим","Ситимобил","Яндекс Драйв","Делимобиль","Ситидрайв","BelkaCar",
                "Читай-город","ЛитРес","МИФ.Курсы","Островок","Туту","OneTwoTrip",
                "Яндекс Путешествия","Aviasales","Яндекс Афиша","КАРО","Киномакс","Синема Парк и Формула Кино",
-               "Яндекс Плюс","Кинопоиск","Иви")
+               "Яндекс Плюс","Кинопоиск","Иви","VK Музыка","Яндекс Музыка")
         self.assertEqual(list(snapshot.shops),list(names))
-        self.assertEqual(len(STATIC_SHOPS),68)
+        self.assertEqual(len(STATIC_SHOPS),70)
         self.assertEqual(len(CATEGORY_LABELS),13)
         self.assertEqual(snapshot.active_db_names(),["Лента"])
         self.assertEqual(snapshot.count_active(),1)
@@ -464,7 +484,7 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         self.db.add("Ozon","PUBLIC","1%","matching fixture","",None)
         self.assertEqual(self.db.count(),4)
         self.assertEqual((await self.post("/start")).status,200)
-        self.assertIn("68 магазинов",self.session.sent[-1].text)
+        self.assertIn("70 магазинов",self.session.sent[-1].text)
         self.assertIn("из них с опубликованными активными промокодами — 1",self.session.sent[-1].text)
         self.assertNotIn("catalog:auto:0",self.buttons())
         self.assertEqual((await self.callback("catalog:active:0")).status,200)
