@@ -162,6 +162,8 @@ class NotificationService:
         self.retry_after = 0
 
     async def subscribe(self, chat_id, shop_key, name):
+        if not self.allowed_shop(name):
+            return False
         async with self.lock:
             return await asyncio.to_thread(self.store.subscribe, chat_id, shop_key, name)
 

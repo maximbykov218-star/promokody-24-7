@@ -19,6 +19,13 @@ CATEGORY_DEFINITIONS = (
         "ВкусВилл|VkusVill", "Ашан|Auchan", "METRO|Метро", "Самокат|Samokat",
         "Купер|Kuper|СберМаркет", "Яндекс Еда|Yandex Eda", "Яндекс Лавка|Yandex Lavka",
         "Додо Пицца|Dodo Pizza",
+        "Бургер Кинг|Burger King|БК",
+        "Вкусно — и точка|Вкусно и точка",
+        "Pizza Mia|Пицца Миа|Пица Миа|Пиццамия",
+        "Суши Wok|Суши Вок|Sushi Wok",
+        "Суши Мастер|Sushi Master",
+        "Тануки|Tanuki|TanukiFamily",
+        "Якитория|Yakitoriya",
     )),
     ("electronics", "📱 Электроника и техника", (
         "М.Видео|MVideo|МВидео", "Эльдорадо|Eldorado", "DNS|ДНС", "Ситилинк|Citilink",
@@ -40,8 +47,14 @@ CATEGORY_DEFINITIONS = (
         "Hoff|Хофф", "Диван.ру|Divan.ru|Диван ру",
     )),
     ("sport", "⚽ Спорт и отдых", ("Спортмастер|Sportmaster",)),
-    ("auto", "🚗 Авто и запчасти", (
-        "Exist|Экзист", "Автодок|Autodoc", "Колёса Даром|Колеса Даром|Kolesa Darom",
+    ("mobility", "🚕 Такси и каршеринг", (
+        "Яндекс Go|Яндекс Такси|Yandex Go|Yandex Taxi",
+        "Максим|Такси Максим|Maxim",
+        "Ситимобил|Citymobil",
+        "Яндекс Драйв|Yandex Drive",
+        "Делимобиль|Delimobil",
+        "Ситидрайв|Citydrive",
+        "BelkaCar|БелкаКар|Белка Кар",
     )),
     ("books", "📚 Книги и образование", (
         "Читай-город|Chitai Gorod|Читай город", "ЛитРес|Литрес|LitRes",
@@ -50,6 +63,10 @@ CATEGORY_DEFINITIONS = (
     ("travel", "✈️ Путешествия и билеты", (
         "Островок|Ostrovok", "Туту|Tutu|Туту.ру", "OneTwoTrip|Вантутрип",
         "Яндекс Путешествия|Yandex Travel", "Aviasales|Авиасейлс|Авиа сейлс", "Яндекс Афиша|Yandex Afisha",
+    )),
+    ("cinema", "🎬 Кинотеатры", (
+        "КАРО|Karo|Каро Фильм", "Киномакс|Kinomax",
+        "Синема Парк и Формула Кино|Синема Парк|Формула Кино|Кинотеатр.Ру",
     )),
     ("digital", "💻 Онлайн-сервисы", (
         "Яндекс Плюс|Yandex Plus", "Кинопоиск|Kinopoisk", "Иви|Ivi",

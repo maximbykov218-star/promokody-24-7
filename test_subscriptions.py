@@ -208,6 +208,23 @@ class SubscriptionTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_auto_subscriptions_are_hidden_rejected_and_not_delivered(self):
+        await self.callback("subs:on:"+shop_key("Exist"),43)
+        self.assertFalse(self.store.list(43))
+        self.assertFalse(await self.notifications.subscribe(43,subscription_key("Exist"),"Exist"))
+        key=subscription_key("Exist")
+        await asyncio.to_thread(self.store.subscribe,43,key,"Exist")
+        promo=self.db.add("Exist","OLDAUTO","1%","Fixture","",None)
+        self.assertEqual(await self.notifications.enqueue(promo,"Exist","OLDAUTO",now_us()),0)
+        await asyncio.to_thread(self.store.enqueue,promo,key,"OLDAUTO",now_us())
+        await self.callback("subs:home",43)
+        self.assertNotIn("Exist",self.session.sent[-1].text)
+        self.assertIn("Пока подписок нет",self.session.sent[-1].text)
+        await self.drain()
+        self.assertFalse(self.delivered())
+        await self.callback("subs:clear",43)
+        self.assertFalse(self.store.list(43))
+
     async def test_removed_shop_cannot_subscribe_and_old_queue_cannot_send(self):
         await self.callback("subs:on:"+shop_key("Braun"),43)
         self.assertFalse(self.store.list(43))

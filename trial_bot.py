@@ -319,7 +319,7 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
         if len(parts) != 3:
             return
         _, scope, suffix = parts
-        if scope in {"other", "gifts"}:
+        if scope in {"other", "gifts", "auto"}:
             await render_catalog(call.message, "Этот раздел убран. Выбери магазин из нового каталога.", back_keyboard())
             return
         if scope not in {"all", "active", *CATEGORY_LABELS} or not suffix.isascii() or not suffix.isdigit() or len(suffix) > 5:
@@ -333,7 +333,8 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
             markup = back_keyboard()
         else:
             try:
-                rows = await asyncio.to_thread(notifications.store.list, message.chat.id)
+                stored_rows = await asyncio.to_thread(notifications.store.list, message.chat.id)
+                rows = [row for row in stored_rows if allowed_shop(row["shop_name"])]
             except Exception:
                 logging.getLogger(__name__).warning("Subscription list temporarily unavailable")
                 await message.answer("Подписки временно недоступны. Попробуй позже.", reply_markup=back_keyboard())
@@ -351,7 +352,7 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
                 nav.append(InlineKeyboardButton(text="Далее ▶️", callback_data=f"subs:page:{page+1}"))
             if nav:
                 kb.row(*nav)
-            if rows:
+            if stored_rows:
                 kb.row(InlineKeyboardButton(text="🔕 Отключить все подписки", callback_data="subs:clear"))
             kb.row(InlineKeyboardButton(text="➕ Выбрать магазины", callback_data="catalog:home"))
             markup = kb.as_markup()
@@ -599,7 +600,8 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
     async def stats(message: Message):
         if not await require_admin(message):
             return
-        await message.answer(f"🎟 Активных промокодов: {await asyncio.to_thread(db.count)}\n" +
+        snapshot = await catalog()
+        await message.answer(f"🎟 Активных промокодов: {await asyncio.to_thread(db.count, shops=snapshot.active_db_names())}\n" +
                              ("ID чатов сохраняются только в отдельной базе при подписке на уведомления."
                               if notifications else "Личные данные пользователей не сохраняются."))
 

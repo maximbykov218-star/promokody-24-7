@@ -139,9 +139,17 @@ class PromoDB:
             rows = self.execute(conn, "SELECT DISTINCT shop FROM trial_promos WHERE " + ACTIVE + " ORDER BY shop", (today(),)).fetchall()
             return [r["shop"] for r in rows]
 
-    def count(self):
+    def count(self, shops=None):
+        clauses = [ACTIVE]
+        args = [today()]
+        if shops is not None:
+            shops = tuple(dict.fromkeys(shops))
+            if not shops:
+                return 0
+            clauses.append("shop IN (" + ",".join("?" for _ in shops) + ")")
+            args.extend(shops)
         with self.connect() as conn:
-            return self.execute(conn, "SELECT COUNT(*) AS n FROM trial_promos WHERE " + ACTIVE, (today(),)).fetchone()["n"]
+            return self.execute(conn, "SELECT COUNT(*) AS n FROM trial_promos WHERE " + " AND ".join(clauses), args).fetchone()["n"]
 
     def deactivate(self, shop, code):
         with self.connect() as conn:
