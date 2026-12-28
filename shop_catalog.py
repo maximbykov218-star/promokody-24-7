@@ -47,7 +47,7 @@ CATEGORY_DEFINITIONS = (
         "Hoff|Хофф", "Диван.ру|Divan.ru|Диван ру",
     )),
     ("sport", "⚽ Спорт и отдых", ("Спортмастер|Sportmaster",)),
-    ("mobility", "🚕 Такси и каршеринг", (
+    ("mobility", "🛴 Такси, каршеринг и самокаты", (
         "Яндекс Go|Яндекс Такси|Yandex Go|Yandex Taxi",
         "Максим|Такси Максим|Maxim",
         "Ситимобил|Citymobil",
@@ -55,6 +55,9 @@ CATEGORY_DEFINITIONS = (
         "Делимобиль|Delimobil",
         "Ситидрайв|Citydrive",
         "BelkaCar|БелкаКар|Белка Кар",
+        "Whoosh|Вуш|ВУШ",
+        "МТС Юрент|Юрент|Urent|MTS Urent|МТС Urent",
+        "Яндекс Go Самокаты|Яндекс Самокаты|Самокаты Яндекс Go|Самокаты в Яндекс Go|Yandex Go Scooters|Yandex Scooters",
     )),
     ("books", "📚 Книги и образование", (
         "Читай-город|Chitai Gorod|Читай город", "ЛитРес|Литрес|LitRes",
