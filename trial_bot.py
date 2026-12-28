@@ -27,6 +27,7 @@ from discovery import Discovery
 from shop_catalog import ShopCatalog, CATEGORY_LABELS, normalize, allowed_shop, resolve_shop
 from subscriptions import NotificationService, production_store, now_us
 from shop_visuals import icon, header_image
+from audience import Audience
 
 WELCOME_IMAGE = Path(__file__).resolve().with_name("welcome.jpg")
 
@@ -175,10 +176,11 @@ async def acknowledge_callback(call, *args, **kwargs):
 
 class AccessAndRateLimit(BaseMiddleware):
     """Only direct chats, public reads when enabled; bounded temporary rate counters."""
-    def __init__(self, admins, public):
+    def __init__(self, admins, public, audience=None):
         self.admins = admins
         self.public = public
         self.recent = OrderedDict()
+        self.audience = audience
 
     async def __call__(self, handler, event, data):
         if isinstance(event, Message):
@@ -204,12 +206,19 @@ class AccessAndRateLimit(BaseMiddleware):
                 return None
             times.append(now)
             self.recent[user_id] = times
-        return await handler(event, data)
+        result = await handler(event, data)
+        if self.public and self.audience and user_id not in self.admins and not event.from_user.is_bot:
+            try:
+                await asyncio.to_thread(self.audience.observe, user_id, today())
+            except Exception:
+                # Analytics is optional: never interrupt catalog delivery or log personal data.
+                logging.getLogger(__name__).warning("Audience aggregation unavailable")
+        return result
 
-def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, notifications=None):
+def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, notifications=None, audience=None):
     dp = Dispatcher()
     public = public and not disposable
-    access = AccessAndRateLimit(admins, public)
+    access = AccessAndRateLimit(admins, public, audience)
     dp.message.outer_middleware(access)
     dp.callback_query.outer_middleware(access)
 
@@ -288,8 +297,10 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
                   "/search слово — поиск промокодов\n\n"
                   "Каталог регулярно пополняется. Проверяем условия и сроки по официальным источникам. "
                   "Если кодов нет, загляни позже. Условия акции проверяй в магазине.")
+        if audience:
+            text += "\n\nСтатистика использования: только сводная оценка аудитории, без сохранения ID посетителей."
         if is_admin(message):
-            text += "\n\n🔐 <b>Меню владельца</b>\n/add — добавить код\n/remove — скрыть код\n/stats — статистика каталога\n/find — проверить источник\n/candidates — найденные коды"
+            text += "\n\n🔐 <b>Меню владельца</b>\n/add — добавить код\n/remove — скрыть код\n/stats — статистика каталога и аудитории\n/find — проверить источник\n/candidates — найденные коды"
             if disposable:
                 text += "\n⚠️ Локальная демо-база может очиститься при перезапуске."
         try:
@@ -625,16 +636,26 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
         if not await require_admin(message):
             return
         snapshot = await catalog()
-        await message.answer(f"🎟 Активных промокодов: {await asyncio.to_thread(db.count, shops=snapshot.active_db_names())}\n" +
-                             ("ID чатов сохраняются только в отдельной базе при подписке на уведомления."
-                              if notifications else "Личные данные пользователей не сохраняются."))
+        text = f"🎟 Активных промокодов: {await asyncio.to_thread(db.count, shops=snapshot.active_db_names())}\n"
+        if audience:
+            try:
+                started, values = await asyncio.to_thread(audience.report, today())
+                text += "\n📊 Аудитория (оценка, без владельца)\n"
+                for label, (visitors, interactions) in zip(("Сегодня", "На этой неделе", "В этом месяце"), values):
+                    text += f"{label}: ≈ {visitors} чел. / {interactions} обращений\n"
+                text += f"Учёт с {started}. До этой даты данных нет. Число людей приблизительное; сохраняются только агрегаты.\n"
+            except Exception:
+                text += "\nСтатистика аудитории временно недоступна.\n"
+        text += ("ID чатов сохраняются только в отдельной базе при подписке на уведомления."
+                 if notifications else "Личные данные пользователей не сохраняются.")
+        await message.answer(text)
 
     @dp.message()
     async def fallback(message: Message):
         await message.answer("Нажми /start, чтобы открыть меню.")
     return dp
 
-def make_app(bot, dp, db, secret, public_url=None, discovery=None, notifications=None):
+def make_app(bot, dp, db, secret, public_url=None, discovery=None, notifications=None, audience=None):
     if not re.fullmatch(r"[A-Za-z0-9_-]{20,256}", secret):
         raise ValueError("WEBHOOK_SECRET must be 20–256 letters, digits, hyphens or underscores")
     app = web.Application(client_max_size=1024**2)
@@ -648,6 +669,11 @@ def make_app(bot, dp, db, secret, public_url=None, discovery=None, notifications
         nonlocal worker, notification_worker
         await asyncio.to_thread(db.init)
         await asyncio.to_thread(db.init_discovery)
+        if audience:
+            try:
+                await asyncio.to_thread(audience.init)
+            except Exception:
+                logging.warning("Audience aggregation initialization unavailable")
         if notifications:
             await asyncio.to_thread(notifications.store.init)
         # Registration is explicit at actual service launch, not during local tests.
@@ -715,9 +741,12 @@ def main():
     store = production_store(os.getenv("SUBSCRIPTIONS_ENABLED", "0") if public_mode else "0",
                              os.getenv("SUBSCRIPTIONS_DATABASE_URL", ""), url)
     notifications = make_notifications(store, db)
+    # The key separates aggregate calculations from webhook authentication.
+    from hmac import digest
+    audience = Audience(db, digest(raw_secret.encode(), b"audience-aggregate-v1", "sha256")) if url and public_mode else None
     dp = make_dispatcher(db, admins, disposable=not bool(url), public=public_mode,
-                         discovery=discovery, notifications=notifications)
-    web.run_app(make_app(bot, dp, db, secret, public_url, discovery, notifications), host="0.0.0.0",
+                         discovery=discovery, notifications=notifications, audience=audience)
+    web.run_app(make_app(bot, dp, db, secret, public_url, discovery, notifications, audience), host="0.0.0.0",
                 port=int(os.environ.get("PORT", "10000")))
 
 if __name__ == "__main__":
