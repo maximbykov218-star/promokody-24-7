@@ -107,7 +107,7 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(header_image(shop.name).startswith(b"\xff\xd8"))
         self.db.add("Pizza Mia", "TESTPIZZA", "10%", "Fixture", "", None)
         self.assertEqual((await self.callback("catalog:active:0")).status, 200)
-        self.assertEqual(self.buttons()[f"shopid:{shop_key('Pizza Mia')}"], "🍕 Pizza Mia")
+        self.assertEqual(self.buttons()[f"shopid:{shop_key('Pizza Mia')}"], "🍕 Pizza Mia ✅")
         self.assertEqual((await self.callback("shopid:" + shop_key("Pizza Mia"))).status, 200)
         self.assertIsInstance(self.session.sent[-2], SendPhoto)
         self.assertIsInstance(self.session.sent[-1], SendMessage)
@@ -117,7 +117,7 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.callback("shopid:" + shop_key("Pizza Mia"))).status, 200)
         self.assertIn("TESTPIZZA", self.session.sent[-1].text)
         self.assertEqual((await self.callback("catalog:food:1")).status, 200)
-        self.assertEqual(self.buttons()[f"shopid:{shop_key('Pizza Mia')}"], "🍕 Pizza Mia •")
+        self.assertEqual(self.buttons()[f"shopid:{shop_key('Pizza Mia')}"], "🍕 Pizza Mia ✅")
 
     async def test_health_and_auth(self):
         self.assertEqual((await self.client.get("/healthz")).status, 200)
@@ -278,7 +278,7 @@ class TrialTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.callback("catalog:market:0",uid=43)).status,200)
         self.assertIn("Маркетплейсы", self.session.sent[-1].text)
         buttons=self.buttons()
-        self.assertEqual(buttons[f"shopid:{shop_key('Ozon')}"], "📦 Ozon •")
+        self.assertEqual(buttons[f"shopid:{shop_key('Ozon')}"], "📦 Ozon ✅")
         self.assertEqual(buttons[f"shopid:{shop_key('Wildberries')}"], "🛍 Wildberries")
         self.assertNotIn(f"shopid:{shop_key('Лента')}", buttons)
         self.assertEqual((await self.callback("catalog:active:0",uid=43)).status,200)

@@ -122,7 +122,7 @@ def catalog_home_keyboard(catalog):
 def catalog_title(catalog):
     return (f"Выбери магазин или категорию. В каталоге {len(catalog.shops)} магазинов и сервисов, "
             f"из них с опубликованными активными промокодами — {catalog.count_active()}.\n"
-            "• — есть активный промокод. Если отметки нет, пока нет опубликованных активных кодов.")
+            "✅ — есть активный промокод. Если отметки нет, пока нет опубликованных активных кодов.")
 
 def back_keyboard():
     kb = InlineKeyboardBuilder()
@@ -133,10 +133,10 @@ def shop_keyboard(catalog, names, page=0, scope="all", paginate=True):
     kb = InlineKeyboardBuilder()
     page = max(0, min(page, (len(names) - 1) // PAGE_SIZE))
     for shop in names[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
-        active = catalog.is_active(shop) and scope != "active"
-        marker = " •" if active else ""
+        active = catalog.is_active(shop)
+        marker = " ✅" if active else ""
         kb.button(text=(icon(shop) + " " + shop)[:58] + marker, callback_data=f"shopid:{shop_key(shop)}",
-                  **({"style": "success"} if active else {}))
+                  **({"style": "success"} if active and scope != "active" else {}))
     kb.adjust(2)
     nav = []
     if paginate and page > 0:
@@ -160,7 +160,7 @@ def catalog_page(catalog, scope, page):
     else:
         text = f"{title} — {len(names)}. Страница {page + 1}/{last + 1}."
         if scope != "active":
-            text += "\n• — есть активный промокод."
+            text += "\n✅ — есть активный промокод."
     return text, shop_keyboard(catalog, names, page, scope)
 
 async def acknowledge_callback(call, *args, **kwargs):
@@ -318,7 +318,7 @@ def make_dispatcher(db, admins, disposable=False, public=True, discovery=None, n
             await message.answer("Магазин не найден. Попробуй другое написание: /shops Озон или /shops Ozon.",
                                  reply_markup=back_keyboard())
             return
-        text = f"Найдено магазинов: {len(names)}. • — есть активный промокод."
+        text = f"Найдено магазинов: {len(names)}. ✅ — есть активный промокод."
         if len(names) > PAGE_SIZE:
             text += f" Показаны первые {PAGE_SIZE}; уточни название для остальных."
         await message.answer(text, reply_markup=shop_keyboard(snapshot, names, scope="search", paginate=False))
